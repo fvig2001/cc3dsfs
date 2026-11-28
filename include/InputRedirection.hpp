@@ -132,6 +132,9 @@ struct JoystickSnapshot {
 MotionSnapshot poll_motion_sdl();
 void close_motion_sdl();
 bool motion_backend_available();
+// One line describing what the motion backend is doing/seeing (SDL version, joysticks SDL sees, the controller in
+// use, errors). Thread safe, meant to be printed whenever it changes.
+std::string motion_backend_status();
 
 // Implemented in InputRedirectionSFML.cpp. Merges every connected SFML joystick.
 JoystickSnapshot take_joystick_snapshot();

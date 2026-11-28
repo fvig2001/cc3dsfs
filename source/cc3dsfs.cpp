@@ -1120,6 +1120,15 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 		if(ir_manager.consume_status_change(ir_status, ir_text))
 			UpdateOutText(out_text_data, ir_text, ir_text, (ir_status == ir::Status::RETRYING) ? TEXT_KIND_WARNING : TEXT_KIND_NORMAL);
 
+		{
+			// What the motion backend (SDL2) is doing, printed whenever it changes (not only in debug mode)
+			static std::string ir_motion_status_prev;
+			const std::string ir_motion_status = ir::motion_backend_status();
+			if(ir_motion_status != ir_motion_status_prev) {
+				ir_motion_status_prev = ir_motion_status;
+				ActualConsoleOutText("IR motion: " + ir_motion_status);
+			}
+		}
 		if(override_data.ir_debug) {
 			static ir::JoystickSnapshot ir_debug_prev;
 			const ir::JoystickSnapshot ir_debug_now = ir_manager.get_joystick_snapshot();

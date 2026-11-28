@@ -37,6 +37,7 @@ All of them should get downloaded automatically via CMake during the building pr
 Linux users who wish to compile this, will also need to install the SFML dependencies. Different distributions will require slightly different processes.
 Below, the command for Debian-based distributions, which also lists the required libraries.
 
+Needs SDL2 package via libsdl2-dev
 ```
 sudo apt update
 sudo apt install \
@@ -157,7 +158,7 @@ Everything in `/tmp` is gone after a reboot, so the copy has to be done again ea
 ### Send rate and motion (gyro/accelerometer)
 
 - **Send rate:** frames are now sent at `send_rate_hz` (default 120, range 20-250) on a fixed schedule instead of a fixed 20 Hz, and a button/stick/touch change is sent right away instead of waiting for the next tick. Motion is read on the sender thread, so it doesn't depend on how fast the window is polled.
-- **Motion:** if SDL2 (2.0.14 or newer) was found at build time (`-DUSE_SDL2_MOTION=OFF` disables it), the first connected controller that has a gyroscope or accelerometer (Joy-Con, Switch Pro, DualShock 4, DualSense...) is read and sent in an extended 36-byte frame that needs the Luma3DS "Consolizer" fork. Without motion, normal 20-byte frames are sent, so it still works with any InputRedirection build. Currently the Luma side only redirects the gyroscope; accelerometer values are sent too, but ignored until the accelerometer hook exists.
+- **Motion:** if SDL2 (2.0.14 or newer) was built in (CMake uses the installed one, or downloads and builds SDL2 automatically when there is none; `-DUSE_SDL2_MOTION_DOWNLOAD=OFF` stops the download and `-DUSE_SDL2_MOTION=OFF` disables motion). the first connected controller that has a gyroscope or accelerometer (Joy-Con, Switch Pro, DualShock 4, DualSense...) is read and sent in an extended 36-byte frame that needs the Luma3DS "Consolizer" fork. Without motion, normal 20-byte frames are sent, so it still works with any InputRedirection build. Currently the Luma side only redirects the gyroscope; accelerometer values are sent too, but ignored until the accelerometer hook exists. The console prints an `IR motion:` line whenever the state of the motion backend changes (SDL missing, joysticks SDL sees, controller in use), which is the first thing to check when motion doesn't work.
 - **Settings** (in `input_redirection.cfg` or as `ir_<name>` on the command line): `send_rate_hz`, `motion_enabled`, `gyro_counts_per_dps` (default 14.375), `accel_counts_per_g` (default 512), `gyro_deadzone_dps` (default 0.5), `motion_gyro_map` (default `z,x,y`: 3DS roll, pitch, yaw taken from SDL's x, y, z), `motion_accel_map` (default `x,-z,y`). A `-` flips the sign of an axis.
 - **Calibrating:** the axis maps, signs and scales are a first guess. Run with `ir_debug` and watch the `IR debug: motion` lines (raw 3DS units, twice per second) while tilting/rotating the controller, then edit the maps until the 3DS reacts correctly.
 - On Linux, Joy-Cons need the `hid-nintendo` kernel driver (or SDL's HIDAPI Joy-Con support) so that SDL can see their sensors.
