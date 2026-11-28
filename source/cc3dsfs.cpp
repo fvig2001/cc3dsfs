@@ -50,6 +50,7 @@ struct override_all_data {
 	bool auto_connect_to_first = false;
 	std::string ir_ip = "";
 	int control_port = ctl::DEFAULT_PORT; // Port for --update_settings. 0 turns it off
+	std::string config_dir = ""; // Folder for all the config files. Empty means the default one
 	bool ir_debug = false;
 	bool auto_close = false;
 	bool force_disable_nisetro_ds = false;
@@ -901,6 +902,8 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 		ir_config.enabled = true;
 		ir_manager.set_config(ir_config);
 	}
+	if(ir::motion_backend_available())
+		ir_manager.set_motion_source(ir::poll_motion_sdl, ir::close_motion_sdl);
 	ir_manager.start();
 	ctl::Server control_server;
 	bool did_first_connection = false;
@@ -1143,6 +1146,19 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 				ActualConsoleOutText(ir_debug_text.str());
 				memcpy(ir_debug_prev_frame, ir_debug_frame, ir::FRAME_SIZE);
 			}
+
+			// Motion data (gyro/accelerometer) changes all the time, so only report it twice per second.
+			// Raw 3DS units: use them to check the axis maps and scales in input_redirection.cfg.
+			static auto ir_debug_motion_time = std::chrono::steady_clock::now();
+			const auto ir_debug_motion_now = std::chrono::steady_clock::now();
+			if(ir_debug_motion_now - ir_debug_motion_time >= std::chrono::milliseconds(500)) {
+				ir_debug_motion_time = ir_debug_motion_now;
+				uint8_t ir_debug_motion[ir::MOTION_EXT_SIZE];
+				if(ir_manager.get_last_motion(ir_debug_motion)) {
+					auto s16 = [&](int i) { return (int)(int16_t)((uint16_t)ir_debug_motion[i] | ((uint16_t)ir_debug_motion[i + 1] << 8)); };
+					ActualConsoleOutText("IR debug: motion accel(x,y,z)=" + std::to_string(s16(0)) + "," + std::to_string(s16(2)) + "," + std::to_string(s16(4)) + " gyro(roll,pitch,yaw)=" + std::to_string(s16(6)) + "," + std::to_string(s16(8)) + "," + std::to_string(s16(10)));
+				}
+			}
 		}
 
 		if(capture_data->status.new_error_text) {
@@ -1293,6 +1309,21 @@ static bool parse_string_arg(int &index, int argc, char **argv, std::string &tar
 	return true;
 }
 
+// Options about where the settings are loaded from and saved to. Returns true if argv[i] was one of them.
+static bool parse_storage_arg(int &i, int argc, char **argv, override_all_data &override_data, bool &config_dir_requested) {
+	// Same as --profile, but the profile is not saved over when the program closes
+	if(parse_int_arg(i, argc, argv, override_data.loaded_profile, "--profile_no_save")) {
+		override_data.auto_save = false;
+		return true;
+	}
+	// Folder for all the config files. (--config_path is accepted as well)
+	if(parse_string_arg(i, argc, argv, override_data.config_dir, "--config_dir") || parse_string_arg(i, argc, argv, override_data.config_dir, "--config_path")) {
+		config_dir_requested = true;
+		return true;
+	}
+	return false;
+}
+
 int main(int argc, char **argv) {
 	// "--update_settings name=value ...": talks to an already running cc3dsfs instead of starting a new one
 	for(int i = 1; i < argc; i++)
@@ -1308,6 +1339,7 @@ int main(int argc, char **argv) {
 	volatile bool can_do_output = true;
 	bool mono_app_default_value = false;
 	std::string touch_file_path = "";
+	bool config_dir_requested = false;
 	#ifdef ANDROID_COMPILATION
 		mono_app_default_value = true;
 	#endif
@@ -1363,6 +1395,8 @@ int main(int argc, char **argv) {
 		if(parse_existence_arg(i, argv, override_data.force_disable_optimize_new_3ds_v2, true, "--no_opt_n3ds2_cc"))
 			continue;
 		if(parse_existence_arg(i, argv, override_data.force_disable_optimize_old_old_2ds, true, "--no_opt_o2ds_cc"))
+			continue;
+		if(parse_storage_arg(i, argc, argv, override_data, config_dir_requested))
 			continue;
 		if(parse_int_arg(i, argc, argv, override_data.loaded_profile, "--profile"))
 			continue;
@@ -1432,7 +1466,11 @@ int main(int argc, char **argv) {
 		ActualConsoleOutText("  --profile         Loads the profile with the specified ID at startup");
 		ActualConsoleOutText("                    instead of the default one. When the program closes,");
 		ActualConsoleOutText("                    the data is also saved to the specified profile.");
+		ActualConsoleOutText("  --profile_no_save Same as --profile, but the data is not saved to the");
+		ActualConsoleOutText("                    profile when the program closes.");
 		ActualConsoleOutText("  --no_auto_save    Disables automatic save when closing the software.");
+		ActualConsoleOutText("  --config_dir PATH Uses this folder for all the config files, instead of");
+		ActualConsoleOutText("                    the default one (--config_path works too).");
 		ActualConsoleOutText("  --list_joysticks  Prints a list of all the detected joysticks.");
 		ActualConsoleOutText("  --touch_file      Path of a file that the program should create when exiting.");
 		ActualConsoleOutText("  --ir_ip IP        Sends controller/touch input to the 3DS at IP (InputRedirection).");
@@ -1450,6 +1488,14 @@ int main(int argc, char **argv) {
 		ActualConsoleOutText("  --pi_pud_down     Sets the pull-up GPIO mode to down. Default is up.");
 		#endif
 		return 0;
+	}
+	if(config_dir_requested) {
+		if(override_data.config_dir.empty()) {
+			// Quietly using the default folder would defeat the point of asking for another one
+			ActualConsoleOutTextError("--config_dir needs the path of a folder.");
+			return 1;
+		}
+		set_config_dir_override(override_data.config_dir);
 	}
 	create_out_folder();
 	init_extra_buttons_poll(page_up_id, page_down_id, enter_id, power_id, use_pud_up);

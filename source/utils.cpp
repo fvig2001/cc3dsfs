@@ -398,7 +398,20 @@ ANativeActivity* getAndroidNativeActivity() {
 }
 #endif
 
+static std::string config_dir_override = "";
+
+void set_config_dir_override(const std::string &path) {
+	config_dir_override = path;
+	// "/tmp/cfg/" and "/tmp/cfg" are the same folder. (A lone "/" is kept as it is.)
+	while((config_dir_override.size() > 1) && ((config_dir_override.back() == '/') || (config_dir_override.back() == '\\')))
+		config_dir_override.pop_back();
+}
+
 std::string get_base_path(bool for_presets, bool do_existence_check) {
+	// Asked for explicitly, so it is always used: there is no quiet fallback to the current folder.
+	if(!config_dir_override.empty())
+		return config_dir_override + (for_presets ? "/presets/" : "/");
+
 	std::string cfg_dir = "./";
 	const char* env_p = NULL;
 	bool add_config = true;

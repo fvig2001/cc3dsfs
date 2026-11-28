@@ -12,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -22,6 +23,14 @@ constexpr uint16_t UDP_PORT = 4950;
 constexpr int TOUCH_SCREEN_WIDTH = 320;
 constexpr int TOUCH_SCREEN_HEIGHT = 240;
 constexpr int FRAME_SIZE = 20;
+// Optional motion extension understood by the Luma3DS "Consolizer" fork: 16 more bytes after the base frame.
+//   +20 s16 accel x,y,z   +26 s16 gyro x(roll),y(pitch),z(yaw)   +32 u32 flags (bit0 accel valid, bit1 gyro valid)
+constexpr int MOTION_EXT_SIZE = 16;
+constexpr int MOTION_FRAME_SIZE = FRAME_SIZE + MOTION_EXT_SIZE;
+constexpr uint32_t MOTION_FLAG_ACCEL = 1u << 0;
+constexpr uint32_t MOTION_FLAG_GYRO = 1u << 1;
+constexpr int MIN_SEND_RATE_HZ = 20;
+constexpr int MAX_SEND_RATE_HZ = 250;
 constexpr int MAX_JOY_BUTTONS = 32;
 constexpr int NUM_JOY_AXES = 8; // Same order as sf::Joystick::Axis: X, Y, Z, R, U, V, PovX, PovY
 
@@ -47,6 +56,16 @@ struct PhysicalInput {
 	bool operator==(const PhysicalInput &o) const { return (kind == o.kind) && (index == o.index); }
 };
 
+// Maps the 3 axes a sensor reports to the 3 axes the 3DS expects: out[i] = sign[i] * in[src[i]].
+struct AxisMap {
+	int src[3] = {0, 1, 2};
+	int sign[3] = {1, 1, 1};
+	bool operator==(const AxisMap &o) const;
+};
+// Text form used in the config: three comma separated axes, e.g. "z,x,-y" (x/y/z, optional +/- in front).
+bool parse_axis_map(const std::string &text, AxisMap &out);
+std::string format_axis_map(const AxisMap &map);
+
 struct Config {
 	bool enabled = false;
 	std::string ip;
@@ -65,6 +84,18 @@ struct Config {
 	// Which joystick axes are the sticks. Defaults assume the Linux Xbox layout.
 	int left_x_axis = 0, left_y_axis = 1, right_x_axis = 4, right_y_axis = 5;
 
+	// Sending rate (the 3DS side polls at about 100 Hz, so there is no point in going much higher)
+	int send_rate_hz = 120;
+	// Motion sensors (gyroscope/accelerometer of the controller, read through SDL2)
+	bool motion_enabled = true;
+	float gyro_counts_per_dps = 14.375f; // 3DS raw gyro units per degree per second
+	float accel_counts_per_g = 512.0f;   // 3DS raw accelerometer units per g
+	float gyro_deadzone_dps = 0.5f;      // Rates below this are sent as 0 (kills the noise of a resting controller)
+	// From SDL's axes (x, y, z) to the 3DS's. Gyro 3DS order is roll, pitch, yaw. Defaults are a first guess,
+	// use the "ir_debug" output to check them and change them in input_redirection.cfg if needed.
+	AxisMap gyro_map;
+	AxisMap accel_map;
+
 	Config();
 	void set_defaults();
 };
@@ -81,12 +112,26 @@ struct TouchState {
 	int x = 0, y = 0;
 };
 
+// What the motion backend reports, in SDL's units: rad/s for the gyroscope and m/s^2 for the accelerometer.
+struct MotionSnapshot {
+	bool accel_valid = false;
+	bool gyro_valid = false;
+	std::array<float, 3> accel{};
+	std::array<float, 3> gyro{};
+};
+
 // What the joystick backend reports. Merged over all connected joysticks.
 struct JoystickSnapshot {
 	bool any_connected = false;
 	std::array<bool, MAX_JOY_BUTTONS> buttons{};
 	std::array<float, NUM_JOY_AXES> axes{}; // -1.0 to 1.0, SFML sign convention
 };
+
+// Implemented in InputRedirectionSDL.cpp. Only call both from the same thread (the sender thread does).
+// Without SDL2 support compiled in, poll_motion_sdl() always reports no motion.
+MotionSnapshot poll_motion_sdl();
+void close_motion_sdl();
+bool motion_backend_available();
 
 // Implemented in InputRedirectionSFML.cpp. Merges every connected SFML joystick.
 JoystickSnapshot take_joystick_snapshot();
@@ -101,6 +146,9 @@ uint32_t encode_circle_pad(float x, float y, bool invert_y);
 uint32_t encode_cpp(float x, float y, bool invert_y, uint32_t ir_buttons);
 uint32_t encode_touch(int x, int y, bool pressed);
 void encode_frame(uint8_t out[FRAME_SIZE], const RawState &raw, const TouchState &pointer_touch, uint32_t ui_interface_bits, const Config &config);
+// Converts a sensor sample to the 3DS raw units and writes the 16 bytes that follow the base frame.
+// Returns false (and writes nothing) if the sample has no valid data.
+bool encode_motion(uint8_t out[MOTION_EXT_SIZE], const MotionSnapshot &motion, const Config &config);
 
 // ---- IPv4 helpers, used by the settings menu ----
 // Strict dotted-quad parsing: exactly 4 numbers of 1-3 digits, each 0-255, nothing else
@@ -134,7 +182,7 @@ public:
 	// Resolves the host and creates the socket. Re-resolves every time it is called.
 	bool open(const std::string &host);
 	bool is_open() const;
-	bool send_frame(const uint8_t frame[FRAME_SIZE]);
+	bool send_frame(const uint8_t *frame, int size = FRAME_SIZE);
 	void close();
 private:
 	struct Impl;
@@ -167,9 +215,14 @@ public:
 	bool update_config_and_save(const Config &config);
 
 	// Called from the thread(s) which pump the window events.
+	// Where the motion samples come from. Called from the sender thread, so the backend can keep thread-bound state.
+	// Set before start(). close_fn is called from the same thread when the sender stops.
+	void set_motion_source(std::function<MotionSnapshot()> poll_fn, std::function<void()> close_fn);
 	void update_joystick(const JoystickSnapshot &snapshot);
 	JoystickSnapshot get_joystick_snapshot() const;
 	void get_last_frame(uint8_t out[FRAME_SIZE]) const; // Last frame built for sending (debugging)
+	// Last motion extension built for sending (debugging). Returns false if the last frame had no motion.
+	bool get_last_motion(uint8_t out[MOTION_EXT_SIZE]) const;
 	// Coordinates are in 3DS bottom screen pixels (0-319, 0-239).
 	void set_touch(int x, int y);
 	void release_touch();
@@ -183,7 +236,8 @@ public:
 
 private:
 	void thread_main();
-	void build_frame(uint8_t out[FRAME_SIZE], bool neutral);
+	// Returns the number of bytes to send (FRAME_SIZE, or MOTION_FRAME_SIZE if there is motion data)
+	int build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const MotionSnapshot &motion);
 
 	mutable std::mutex mtx;
 	std::mutex save_mtx; // Keeps two saves from writing the file at the same time
@@ -196,6 +250,11 @@ private:
 	TouchState touch;
 	uint32_t ui_interface_bits = 0;
 	uint8_t last_frame[FRAME_SIZE] = {};
+	uint8_t last_motion[MOTION_EXT_SIZE] = {};
+	bool last_motion_valid = false;
+	bool input_dirty = false; // Something changed: send now instead of waiting for the next tick
+	std::function<MotionSnapshot()> motion_poll;
+	std::function<void()> motion_close;
 	Status status = Status::DISABLED;
 	Status last_reported_status = Status::DISABLED;
 	std::atomic<bool> touch_redirect_active{false};

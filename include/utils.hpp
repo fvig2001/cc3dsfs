@@ -58,6 +58,11 @@ std::string get_version_string(bool get_letter = true);
 version_t get_version_string_number(std::string version_string);
 void ActualConsoleOutTextError(std::string out_string);
 void ActualConsoleOutText(std::string out_string);
+// Makes all the config files be read from and written to this folder (layouts, presets, keys,
+// shared.cfg, input_redirection.cfg...), instead of the default one. The folder is used as it is:
+// nothing like ".config/cc3dsfs" is added to it. It has priority over the CC3DSFS_CFG_DIR variable.
+// An empty path goes back to the default. Call it before anything reads the config.
+void set_config_dir_override(const std::string &path);
 std::string get_base_path(bool for_presets, bool do_existence_check=true);
 std::string get_base_path_keys();
 std::string get_base_path_device_specific_configs();

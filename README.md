@@ -142,6 +142,26 @@ cc3dsfs can send controller and touch input to a 3DS running [InputRedirection](
 - **Reconnection:** the 3DS side is UDP, so it is never really "connected". If the socket or address fails (network change, 3DS rebooting, hostname not resolving yet), the socket is rebuilt and the host re-resolved, retrying every 0.5s up to 5s. A notification shows when it starts failing and when it recovers. Note that a "sending" status means packets are leaving this computer, not that the 3DS received them. The capture card side uses the existing *Periodic connection try* option, which is now on by default.
 - **Settings** (all in `input_redirection.cfg`): `invert_y`, `invert_ab`, `invert_xy`, 19 bindings (`bind_a`, `bind_b`, ..., `bind_touch1`, `bind_touch2`) written as `button:N`, `axis+:N`, `axis-:N` or `none`, touch presets (`touch1_x/y`, `touch2_x/y`), `deadzone`, `touch_offset_x/y`, and which axes are the sticks. Axis numbers follow SFML's order: 0=X, 1=Y, 2=Z, 3=R, 4=U, 5=V, 6=PovX, 7=PovY. Use `--list_joysticks` to see what SFML detects.
 
+- `--config_dir PATH` (or `--config_path PATH`) makes cc3dsfs read and write **all** its config files in that folder: the main config, `shared.cfg`, the layouts and presets, the keys, the device specific configs and `input_redirection.cfg`. The folder is used as it is (nothing like `.config/cc3dsfs` is added), and it is created if it doesn't exist. It also takes priority over the `CC3DSFS_CFG_DIR` environment variable, which `sudo` and services don't pass on.
+- `--profile_no_save N` loads profile `N` like `--profile N`, but doesn't save the settings over it when the program closes. It is the same as `--profile N --no_auto_save`. Saving from the menu still works, and so does the `input_redirection.cfg` autosave of the Input Redirection menu.
+
+For example, to keep the config on a memory-only folder, so a Raspberry Pi with a read-only system can be turned off at any time:
+
+```
+mkdir -p /tmp/3dsconfig
+cp -rn /home/pi/.config/cc3dsfs/. /tmp/3dsconfig/
+cc3dsfs --config_dir /tmp/3dsconfig --profile_no_save 1
+```
+
+Everything in `/tmp` is gone after a reboot, so the copy has to be done again each time (a boot script, or `ExecStartPre=` in the service). Keep the master copy of the config somewhere which survives, and update it by hand when you want to change it.
+### Send rate and motion (gyro/accelerometer)
+
+- **Send rate:** frames are now sent at `send_rate_hz` (default 120, range 20-250) on a fixed schedule instead of a fixed 20 Hz, and a button/stick/touch change is sent right away instead of waiting for the next tick. Motion is read on the sender thread, so it doesn't depend on how fast the window is polled.
+- **Motion:** if SDL2 (2.0.14 or newer) was found at build time (`-DUSE_SDL2_MOTION=OFF` disables it), the first connected controller that has a gyroscope or accelerometer (Joy-Con, Switch Pro, DualShock 4, DualSense...) is read and sent in an extended 36-byte frame that needs the Luma3DS "Consolizer" fork. Without motion, normal 20-byte frames are sent, so it still works with any InputRedirection build. Currently the Luma side only redirects the gyroscope; accelerometer values are sent too, but ignored until the accelerometer hook exists.
+- **Settings** (in `input_redirection.cfg` or as `ir_<name>` on the command line): `send_rate_hz`, `motion_enabled`, `gyro_counts_per_dps` (default 14.375), `accel_counts_per_g` (default 512), `gyro_deadzone_dps` (default 0.5), `motion_gyro_map` (default `z,x,y`: 3DS roll, pitch, yaw taken from SDL's x, y, z), `motion_accel_map` (default `x,-z,y`). A `-` flips the sign of an axis.
+- **Calibrating:** the axis maps, signs and scales are a first guess. Run with `ir_debug` and watch the `IR debug: motion` lines (raw 3DS units, twice per second) while tilting/rotating the controller, then edit the maps until the 3DS reacts correctly.
+- On Linux, Joy-Cons need the `hid-nintendo` kernel driver (or SDL's HIDAPI Joy-Con support) so that SDL can see their sensors.
+
 ## Changing settings while running (`--update_settings`)
 
 Another program or script can change settings of a cc3dsfs which is already running:
@@ -166,7 +186,7 @@ DONE applied=1 failed=1
 - Input Redirection settings start with `ir_` followed by the name used in `input_redirection.cfg`: `ir_ip`, `ir_enabled`, `ir_touch_enabled`, `ir_invert_y`, `ir_invert_ab`, `ir_invert_xy`, `ir_deadzone`, `ir_bind_home`, ... `ir_ip` takes an IPv4 address or a hostname, and an empty value clears it. Bad addresses such as `192.168.1` or `999.1.1.1` are refused.
 - Settings about the capture hardware (battery, scan lists, capture formats, ...) are refused: they are only loaded from files.
 
-**What happens:** window settings are applied the same way as when a layout is loaded, so the windows are set up again only if something really changed. Changes to layout settings are not written to any layout file (use the *Save* option for that). `ir_` changes are saved to `input_redirection.cfg` right away, like the changes made from the menu. Settings in the same command are independent: if one is refused, the others are still applied.
+**What happens:** window settings are applied the same way as when a layout is loaded, so the windows are set up again only if something really changed. Changes to layout settings are kept in memory, and are saved to the loaded profile when the program closes like any other change, unless it was started with `--profile_no_save` or `--no_auto_save` (see above). The *Save* option of the menu saves them at any time. `ir_` changes are saved to `input_redirection.cfg` right away, like the changes made from the menu. Settings in the same command are independent: if one is refused, the others are still applied.
 
 **How it works:** the running cc3dsfs listens on UDP port `47951` of the local computer (`127.0.0.1` only, nothing from the network can reach it). Use `--control_port N` to pick another port (also for the `--update_settings` command), or `--control_port 0` to turn the feature off. Any program running on the same computer can send settings, so keep that in mind on a shared machine.
 

@@ -10,6 +10,9 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <atomic>
+#include <chrono>
+#include <cmath>
 
 using namespace ir;
 
@@ -327,6 +330,165 @@ static void test_manager_no_ip() {
 	m.stop();
 }
 
+
+// ---- Motion / rate tests ----
+static int16_t rd16s(const uint8_t *p) { return (int16_t)(uint16_t)(p[0] | (p[1] << 8)); }
+
+static void test_axis_map_parse() {
+	AxisMap m;
+	CHECK(parse_axis_map("z,x,-y", m));
+	CHECK_EQ(m.src[0], 2); CHECK_EQ(m.src[1], 0); CHECK_EQ(m.src[2], 1);
+	CHECK_EQ(m.sign[0] == 1, 1); CHECK_EQ(m.sign[2] == -1, 1);
+	CHECK(format_axis_map(m) == "z,x,-y");
+	CHECK(parse_axis_map(" +X , -Y,z ", m)); CHECK(format_axis_map(m) == "x,-y,z");
+	AxisMap before = m;
+	CHECK(!parse_axis_map("x,y", m));
+	CHECK(!parse_axis_map("x,y,z,x", m));
+	CHECK(!parse_axis_map("x,y,w", m));
+	CHECK(!parse_axis_map("x,,z", m));
+	CHECK(!parse_axis_map("xx,y,z", m));
+	CHECK(m == before); // Failed parses leave it alone
+}
+
+static void test_motion_encoding() {
+	Config cfg;
+	uint8_t out[MOTION_EXT_SIZE];
+	MotionSnapshot none;
+	CHECK(!encode_motion(out, none, cfg));
+	// Flat on a table: SDL reports +1g on y. The 3DS expects it on z (default accel map x,-z,y).
+	MotionSnapshot flat; flat.accel_valid = true; flat.accel = {0.0f, 9.80665f, 0.0f};
+	CHECK(encode_motion(out, flat, cfg));
+	CHECK_EQ(rd32(out + 12), MOTION_FLAG_ACCEL);
+	CHECK_EQ(rd16s(out + 0), 0); CHECK_EQ(rd16s(out + 2), 0); CHECK_EQ(rd16s(out + 4), 512);
+	// 1 rad/s of SDL roll (z) becomes 3DS roll (x): 57.2958 dps * 14.375
+	MotionSnapshot spin; spin.gyro_valid = true; spin.gyro = {0.0f, 0.0f, 1.0f};
+	CHECK(encode_motion(out, spin, cfg));
+	CHECK_EQ(rd32(out + 12), MOTION_FLAG_GYRO);
+	CHECK_EQ(rd16s(out + 6), 824); CHECK_EQ(rd16s(out + 8), 0); CHECK_EQ(rd16s(out + 10), 0);
+	// Resting noise is zeroed by the deadzone, big values saturate instead of wrapping
+	MotionSnapshot noise; noise.gyro_valid = true; noise.gyro = {0.002f, -0.002f, 0.002f};
+	CHECK(encode_motion(out, noise, cfg));
+	CHECK_EQ(rd16s(out + 6), 0); CHECK_EQ(rd16s(out + 8), 0); CHECK_EQ(rd16s(out + 10), 0);
+	MotionSnapshot huge; huge.gyro_valid = true; huge.gyro = {0.0f, 1000.0f, -1000.0f};
+	CHECK(encode_motion(out, huge, cfg));
+	// Default gyro map is z,x,y: roll = SDL z (-1000), pitch = SDL x (0), yaw = SDL y (+1000)
+	CHECK_EQ(rd16s(out + 6), -32767); CHECK_EQ(rd16s(out + 8), 0); CHECK_EQ(rd16s(out + 10), 32767);
+	// Both at once
+	MotionSnapshot both = flat; both.gyro_valid = true; both.gyro = spin.gyro;
+	CHECK(encode_motion(out, both, cfg));
+	CHECK_EQ(rd32(out + 12), MOTION_FLAG_ACCEL | MOTION_FLAG_GYRO);
+	// Sign flip through the map
+	cfg.gyro_map = AxisMap(); parse_axis_map("-x,y,z", cfg.gyro_map);
+	MotionSnapshot x; x.gyro_valid = true; x.gyro = {1.0f, 0.0f, 0.0f};
+	CHECK(encode_motion(out, x, cfg)); CHECK_EQ(rd16s(out + 6), -824);
+}
+
+static void test_motion_config() {
+	Config cfg;
+	CHECK(apply_config_setting(cfg, "send_rate_hz", "500") == SettingResult::APPLIED);
+	CHECK_EQ(cfg.send_rate_hz, MAX_SEND_RATE_HZ);
+	CHECK(apply_config_setting(cfg, "send_rate_hz", "1") == SettingResult::APPLIED);
+	CHECK_EQ(cfg.send_rate_hz, MIN_SEND_RATE_HZ);
+	CHECK(apply_config_setting(cfg, "send_rate_hz", "abc") == SettingResult::BAD_VALUE);
+	CHECK(apply_config_setting(cfg, "motion_gyro_map", "y,-x,z") == SettingResult::APPLIED);
+	CHECK(format_axis_map(cfg.gyro_map) == "y,-x,z");
+	CHECK(apply_config_setting(cfg, "motion_accel_map", "nope") == SettingResult::BAD_VALUE);
+	CHECK(apply_config_setting(cfg, "motion_enabled", "0") == SettingResult::APPLIED);
+	CHECK(apply_config_setting(cfg, "gyro_counts_per_dps", "20.5") == SettingResult::APPLIED);
+	// Round trip through a file
+	const char *path = "/tmp/ir_motion_test.cfg";
+	CHECK_EQ(save_config(path, cfg), 0);
+	Config loaded; CHECK_EQ(load_config(path, loaded), 0);
+	CHECK_EQ(loaded.send_rate_hz, MIN_SEND_RATE_HZ);
+	CHECK(!loaded.motion_enabled);
+	CHECK(loaded.gyro_map == cfg.gyro_map);
+	CHECK(std::fabs(loaded.gyro_counts_per_dps - 20.5f) < 0.001f);
+	unlink(path);
+}
+
+static int recv_len(int s, uint8_t *buf, int timeout_ms) {
+	timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	return (int)recv(s, buf, MOTION_FRAME_SIZE, 0);
+}
+
+static void test_manager_rate() {
+	int rx = open_receiver(); CHECK(rx >= 0); if(rx < 0) return;
+	Manager m;
+	Config cfg; cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100;
+	m.set_config(cfg); m.start();
+	uint8_t f[MOTION_FRAME_SIZE];
+	CHECK(recv_len(rx, f, 1000) == FRAME_SIZE); // No motion source: plain 20 bytes frames, like before
+	drain(rx);
+	int count = 0;
+	auto start = std::chrono::steady_clock::now();
+	while(std::chrono::steady_clock::now() - start < std::chrono::seconds(1))
+		if(recv_len(rx, f, 100) > 0) count++;
+	printf("  rate test: %d packets in 1s (asked for 100)\n", count);
+	CHECK(count >= 85 && count <= 115);
+	m.stop();
+	close(rx);
+}
+
+static void test_manager_motion_packets() {
+	int rx = open_receiver(); CHECK(rx >= 0); if(rx < 0) return;
+	Manager m;
+	static std::atomic<bool> closed{false};
+	static std::atomic<bool> have_motion{true};
+	closed = false; have_motion = true;
+	m.set_motion_source([]() {
+		MotionSnapshot s;
+		if(have_motion) { s.accel_valid = true; s.accel = {0.0f, 9.80665f, 0.0f}; s.gyro_valid = true; s.gyro = {0.0f, 0.0f, 1.0f}; }
+		return s;
+	}, []() { closed = true; });
+	Config cfg; cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100;
+	m.set_config(cfg); m.start();
+	uint8_t f[MOTION_FRAME_SIZE];
+	CHECK(recv_len(rx, f, 1000) == MOTION_FRAME_SIZE);
+	CHECK_EQ(rd32(f + 0), 0xFFF); // Base frame is untouched
+	CHECK_EQ(rd32(f + 32), MOTION_FLAG_ACCEL | MOTION_FLAG_GYRO);
+	CHECK_EQ(rd16s(f + 24), 512);
+	CHECK_EQ(rd16s(f + 26), 824);
+	uint8_t ext[MOTION_EXT_SIZE];
+	CHECK(m.get_last_motion(ext));
+	// Controller goes away: back to 20 bytes frames
+	have_motion = false;
+	bool got_plain = false;
+	for(int i = 0; i < 20 && !got_plain; i++)
+		if(recv_len(rx, f, 200) == FRAME_SIZE) got_plain = true;
+	CHECK(got_plain);
+	// Motion can be turned off from the config
+	have_motion = true;
+	cfg.motion_enabled = false; m.set_config(cfg);
+	usleep(100 * 1000); drain(rx);
+	CHECK(recv_len(rx, f, 500) == FRAME_SIZE);
+	m.stop();
+	CHECK(closed);
+	close(rx);
+}
+
+static void test_manager_input_wakes_sender() {
+	int rx = open_receiver(); CHECK(rx >= 0); if(rx < 0) return;
+	Manager m;
+	Config cfg; cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = MIN_SEND_RATE_HZ; // 50 ms between ticks
+	m.set_config(cfg); m.start();
+	uint8_t f[MOTION_FRAME_SIZE];
+	CHECK(recv_len(rx, f, 1000) == FRAME_SIZE);
+	usleep(10 * 1000);
+	JoystickSnapshot snap; snap.any_connected = true; snap.buttons[0] = true; // Default binding: A
+	auto t0 = std::chrono::steady_clock::now();
+	m.update_joystick(snap);
+	bool changed = false;
+	for(int i = 0; i < 3 && !changed; i++)
+		if((recv_len(rx, f, 200) == FRAME_SIZE) && ((rd32(f) & 0xFFF) != 0xFFF)) changed = true;
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+	printf("  input wake test: change reached the socket after %lld ms (tick is 50 ms)\n", (long long)ms);
+	CHECK(changed);
+	CHECK(ms < 30);
+	m.stop();
+	close(rx);
+}
+
 int main() {
 	test_default_frame(); test_a_clears_bit0(); test_ab_swap(); test_xy_swap(); test_ir_buttons();
 	test_touch_encoding(); test_circle_pad_full_right(); test_cpp_ir();
@@ -334,6 +496,7 @@ int main() {
 	test_touch_offset_and_presets(); test_config_roundtrip(); test_config_garbage();
 	test_parse_ipv4_valid(); test_parse_ipv4_invalid(); test_format_and_step(); test_adjust_ipv4_octet(); test_menu_flow_autosaves_each_step(); test_autosave();
 	test_manager_send_and_touch(); test_manager_reconnect(); test_manager_no_ip();
+	test_axis_map_parse(); test_motion_encoding(); test_motion_config(); test_manager_rate(); test_manager_motion_packets(); test_manager_input_wakes_sender();
 	if(failures == 0) printf("ALL TESTS PASSED\n");
 	else printf("%d FAILURE(S)\n", failures);
 	return failures ? 1 : 0;

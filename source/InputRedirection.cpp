@@ -1,6 +1,7 @@
 #include "InputRedirection.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -86,6 +87,13 @@ void Config::set_defaults() {
 	this->left_y_axis = 1;
 	this->right_x_axis = 4;
 	this->right_y_axis = 5;
+	// SDL gyro is (pitch, yaw, roll) and the 3DS wants (roll, pitch, yaw). SDL accel is x right, y up, z towards
+	// the user, and the 3DS lying flat reads +z up and +y away from the user. Signs are unverified, see the README.
+	parse_axis_map("z,x,y", this->gyro_map);
+	parse_axis_map("x,-z,y", this->accel_map);
+	this->gyro_counts_per_dps = 14.375f;
+	this->accel_counts_per_g = 512.0f;
+	this->gyro_deadzone_dps = 0.5f;
 	// enabled, ip and touch_enabled are deliberately left alone: they are not "mappings".
 }
 
@@ -153,6 +161,52 @@ static bool parse_float(const std::string &value, float &out, float min_v, float
 	catch(...) {
 		return false;
 	}
+}
+
+bool AxisMap::operator==(const AxisMap &o) const {
+	for(int i = 0; i < 3; i++)
+		if((this->src[i] != o.src[i]) || (this->sign[i] != o.sign[i]))
+			return false;
+	return true;
+}
+
+bool parse_axis_map(const std::string &text, AxisMap &out) {
+	AxisMap result;
+	size_t pos = 0;
+	for(int i = 0; i < 3; i++) {
+		size_t end = text.find(',', pos);
+		if(((i < 2) && (end == std::string::npos)) || ((i == 2) && (end != std::string::npos)))
+			return false;
+		std::string token = text.substr(pos, (end == std::string::npos) ? std::string::npos : (end - pos));
+		token.erase(std::remove(token.begin(), token.end(), ' '), token.end());
+		int sign = 1;
+		if(!token.empty() && ((token[0] == '-') || (token[0] == '+'))) {
+			sign = (token[0] == '-') ? -1 : 1;
+			token.erase(0, 1);
+		}
+		if(token.size() != 1)
+			return false;
+		const char c = (char)std::tolower((unsigned char)token[0]);
+		if((c < 'x') || (c > 'z'))
+			return false;
+		result.src[i] = c - 'x';
+		result.sign[i] = sign;
+		pos = (end == std::string::npos) ? text.size() : (end + 1);
+	}
+	out = result;
+	return true;
+}
+
+std::string format_axis_map(const AxisMap &map) {
+	std::string text;
+	for(int i = 0; i < 3; i++) {
+		if(i > 0)
+			text += ",";
+		if(map.sign[i] < 0)
+			text += "-";
+		text += (char)('x' + std::min(std::max(map.src[i], 0), 2));
+	}
+	return text;
 }
 
 bool parse_ipv4(const std::string &text, int octets[4]) {
@@ -231,6 +285,13 @@ int save_config(const std::string &path, const Config &config) {
 	file << "left_y_axis=" << config.left_y_axis << std::endl;
 	file << "right_x_axis=" << config.right_x_axis << std::endl;
 	file << "right_y_axis=" << config.right_y_axis << std::endl;
+	file << "send_rate_hz=" << config.send_rate_hz << std::endl;
+	file << "motion_enabled=" << config.motion_enabled << std::endl;
+	file << "gyro_counts_per_dps=" << config.gyro_counts_per_dps << std::endl;
+	file << "accel_counts_per_g=" << config.accel_counts_per_g << std::endl;
+	file << "gyro_deadzone_dps=" << config.gyro_deadzone_dps << std::endl;
+	file << "motion_gyro_map=" << format_axis_map(config.gyro_map) << std::endl;
+	file << "motion_accel_map=" << format_axis_map(config.accel_map) << std::endl;
 	for(int i = 0; i < SLOT_COUNT; i++)
 		file << "bind_" << slot_names[i] << "=" << describe_input(config.bindings[i]) << std::endl;
 	return file.good() ? 0 : 1;
@@ -265,6 +326,13 @@ SettingResult apply_config_setting(Config &config, const std::string &key, const
 	if(key == "left_y_axis") return set_int(config.left_y_axis, 0, NUM_JOY_AXES - 1);
 	if(key == "right_x_axis") return set_int(config.right_x_axis, 0, NUM_JOY_AXES - 1);
 	if(key == "right_y_axis") return set_int(config.right_y_axis, 0, NUM_JOY_AXES - 1);
+	if(key == "send_rate_hz") return set_int(config.send_rate_hz, MIN_SEND_RATE_HZ, MAX_SEND_RATE_HZ);
+	if(key == "motion_enabled") return set_bool(config.motion_enabled);
+	if(key == "gyro_counts_per_dps") return parse_float(value, config.gyro_counts_per_dps, 0.1f, 1000.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
+	if(key == "accel_counts_per_g") return parse_float(value, config.accel_counts_per_g, 1.0f, 30000.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
+	if(key == "gyro_deadzone_dps") return parse_float(value, config.gyro_deadzone_dps, 0.0f, 50.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
+	if(key == "motion_gyro_map") return parse_axis_map(value, config.gyro_map) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
+	if(key == "motion_accel_map") return parse_axis_map(value, config.accel_map) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
 	if(key.compare(0, 5, "bind_") == 0) {
 		std::string name = key.substr(5);
 		for(int slot = 0; slot < SLOT_COUNT; slot++) {
@@ -481,6 +549,49 @@ void encode_frame(uint8_t out[FRAME_SIZE], const RawState &raw, const TouchState
 	put_le32(out + 16, interface_buttons);
 }
 
+static void put_le16(uint8_t *dst, int16_t v) {
+	const uint16_t u = (uint16_t)v;
+	dst[0] = (uint8_t)(u & 0xFF);
+	dst[1] = (uint8_t)(u >> 8);
+}
+
+static int16_t to_counts(float value) {
+	if(std::isnan(value))
+		return 0;
+	// -32768 is never sent: the 3DS hid code treats it as a special value
+	return (int16_t)std::lround(std::min(std::max(value, -32767.0f), 32767.0f));
+}
+
+bool encode_motion(uint8_t out[MOTION_EXT_SIZE], const MotionSnapshot &motion, const Config &config) {
+	uint32_t flags = 0;
+	int16_t accel[3] = {0, 0, 0};
+	int16_t gyro[3] = {0, 0, 0};
+	if(motion.accel_valid) {
+		for(int i = 0; i < 3; i++) {
+			const float g = (config.accel_map.sign[i] * motion.accel[config.accel_map.src[i]]) / 9.80665f;
+			accel[i] = to_counts(g * config.accel_counts_per_g);
+		}
+		flags |= MOTION_FLAG_ACCEL;
+	}
+	if(motion.gyro_valid) {
+		for(int i = 0; i < 3; i++) {
+			float dps = (config.gyro_map.sign[i] * motion.gyro[config.gyro_map.src[i]]) * 57.2957795f;
+			if(std::fabs(dps) < config.gyro_deadzone_dps)
+				dps = 0.0f;
+			gyro[i] = to_counts(dps * config.gyro_counts_per_dps);
+		}
+		flags |= MOTION_FLAG_GYRO;
+	}
+	if(flags == 0)
+		return false;
+	for(int i = 0; i < 3; i++) {
+		put_le16(out + (2 * i), accel[i]);
+		put_le16(out + 6 + (2 * i), gyro[i]);
+	}
+	put_le32(out + 12, flags);
+	return true;
+}
+
 // ---------------------------------------------------------------------------
 // Networking
 // ---------------------------------------------------------------------------
@@ -540,11 +651,11 @@ bool UdpSender::is_open() const {
 	return this->impl->sock != INVALID_SOCK;
 }
 
-bool UdpSender::send_frame(const uint8_t frame[FRAME_SIZE]) {
+bool UdpSender::send_frame(const uint8_t *frame, int size) {
 	if(!this->is_open())
 		return false;
-	int sent = (int)sendto(this->impl->sock, (const char*)frame, FRAME_SIZE, 0, (const sockaddr*)&this->impl->addr, sizeof(this->impl->addr));
-	return sent == FRAME_SIZE;
+	int sent = (int)sendto(this->impl->sock, (const char*)frame, size, 0, (const sockaddr*)&this->impl->addr, sizeof(this->impl->addr));
+	return sent == size;
 }
 
 void UdpSender::close() {
@@ -554,10 +665,11 @@ void UdpSender::close() {
 }
 
 // ---------------------------------------------------------------------------
-// Manager: owns the 20 Hz sender thread and the reconnection logic
+// Manager: owns the sender thread (configurable rate) and the reconnection logic
 // ---------------------------------------------------------------------------
 
-static const std::chrono::milliseconds TICK_PERIOD(50); // 20 Hz, same as the source project
+// The sender wakes up as soon as an input changes, but never sends faster than the maximum rate
+static const std::chrono::microseconds MIN_SEND_GAP(1000000 / MAX_SEND_RATE_HZ);
 static const int RETRY_MIN_MS = 500;
 static const int RETRY_MAX_MS = 5000;
 
@@ -631,9 +743,29 @@ bool Manager::update_config_and_save(const Config &new_config) {
 	return this->save(path) == 0;
 }
 
-void Manager::update_joystick(const JoystickSnapshot &snapshot) {
+void Manager::set_motion_source(std::function<MotionSnapshot()> poll_fn, std::function<void()> close_fn) {
 	std::lock_guard<std::mutex> lock(this->mtx);
-	this->joy = snapshot;
+	this->motion_poll = poll_fn;
+	this->motion_close = close_fn;
+}
+
+void Manager::update_joystick(const JoystickSnapshot &snapshot) {
+	bool changed = false;
+	{
+		std::lock_guard<std::mutex> lock(this->mtx);
+		changed = (snapshot.any_connected != this->joy.any_connected) || (snapshot.buttons != this->joy.buttons) || (snapshot.axes != this->joy.axes);
+		this->joy = snapshot;
+		if(changed)
+			this->input_dirty = true;
+	}
+	if(changed)
+		this->cv.notify_one(); // Don't wait for the next tick to tell the 3DS
+}
+
+bool Manager::get_last_motion(uint8_t out[MOTION_EXT_SIZE]) const {
+	std::lock_guard<std::mutex> lock(this->mtx);
+	memcpy(out, this->last_motion, MOTION_EXT_SIZE);
+	return this->last_motion_valid;
 }
 
 void Manager::get_last_frame(uint8_t out[FRAME_SIZE]) const {
@@ -647,13 +779,21 @@ JoystickSnapshot Manager::get_joystick_snapshot() const {
 }
 
 void Manager::set_touch(int x, int y) {
-	std::lock_guard<std::mutex> lock(this->mtx);
-	this->touch = {true, x, y};
+	{
+		std::lock_guard<std::mutex> lock(this->mtx);
+		this->touch = {true, x, y};
+		this->input_dirty = true;
+	}
+	this->cv.notify_one();
 }
 
 void Manager::release_touch() {
-	std::lock_guard<std::mutex> lock(this->mtx);
-	this->touch.pressed = false;
+	{
+		std::lock_guard<std::mutex> lock(this->mtx);
+		this->touch.pressed = false;
+		this->input_dirty = true;
+	}
+	this->cv.notify_one();
 }
 
 bool Manager::is_touch_redirect_active() const {
@@ -663,11 +803,15 @@ bool Manager::is_touch_redirect_active() const {
 void Manager::set_interface_button(int bit, bool pressed) {
 	if((bit < 0) || (bit > 2))
 		return;
-	std::lock_guard<std::mutex> lock(this->mtx);
-	if(pressed)
-		this->ui_interface_bits |= (1u << bit);
-	else
-		this->ui_interface_bits &= ~(1u << bit);
+	{
+		std::lock_guard<std::mutex> lock(this->mtx);
+		if(pressed)
+			this->ui_interface_bits |= (1u << bit);
+		else
+			this->ui_interface_bits &= ~(1u << bit);
+		this->input_dirty = true;
+	}
+	this->cv.notify_one();
 }
 
 Status Manager::get_status() const {
@@ -699,15 +843,22 @@ bool Manager::consume_status_change(Status &new_status, std::string &text) {
 	return true;
 }
 
-void Manager::build_frame(uint8_t out[FRAME_SIZE], bool neutral) {
+int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const MotionSnapshot &motion) {
 	// Caller holds mtx
 	if(neutral) {
 		encode_frame(out, RawState(), TouchState(), 0, this->config);
-		return;
+		return FRAME_SIZE;
 	}
 	RawState raw = resolve_joystick(this->joy, this->config);
 	encode_frame(out, raw, this->touch, this->ui_interface_bits, this->config);
 	memcpy(this->last_frame, out, FRAME_SIZE);
+	// Old Luma3DS builds only understand the 20 bytes frame, so the motion part is only added when there is motion
+	this->last_motion_valid = this->config.motion_enabled && encode_motion(out + FRAME_SIZE, motion, this->config);
+	if(this->last_motion_valid) {
+		memcpy(this->last_motion, out + FRAME_SIZE, MOTION_EXT_SIZE);
+		return MOTION_FRAME_SIZE;
+	}
+	return FRAME_SIZE;
 }
 
 void Manager::thread_main() {
@@ -716,15 +867,31 @@ void Manager::thread_main() {
 	bool was_sending = false;
 	int backoff_ms = RETRY_MIN_MS;
 	auto next_retry = std::chrono::steady_clock::now();
+	auto next_tick = std::chrono::steady_clock::now();
+	auto last_loop = next_tick - MIN_SEND_GAP;
 
 	std::unique_lock<std::mutex> lock(this->mtx);
+	const std::function<MotionSnapshot()> poll_motion = this->motion_poll;
+	const std::function<void()> close_motion = this->motion_close;
 	while(this->running) {
 		const Config cfg = this->config;
-		uint8_t frame[FRAME_SIZE];
-		uint8_t neutral_frame[FRAME_SIZE];
-		this->build_frame(frame, false);
-		this->build_frame(neutral_frame, true);
 		lock.unlock();
+
+		// Sensors are read here, on this thread, right before building the frame: no extra latency and no
+		// dependency on how fast the window is being polled.
+		MotionSnapshot motion;
+		if(poll_motion && cfg.enabled && cfg.motion_enabled && !cfg.ip.empty())
+			motion = poll_motion();
+
+		lock.lock();
+		uint8_t frame[MOTION_FRAME_SIZE];
+		uint8_t neutral_frame[MOTION_FRAME_SIZE];
+		const int frame_size = this->build_frame(frame, false, motion);
+		this->build_frame(neutral_frame, true, MotionSnapshot());
+		this->input_dirty = false;
+		lock.unlock();
+
+		last_loop = std::chrono::steady_clock::now();
 
 		Status new_status;
 		if(!cfg.enabled)
@@ -754,7 +921,7 @@ void Manager::thread_main() {
 				}
 			}
 			if(sender.is_open()) {
-				if(sender.send_frame(frame)) {
+				if(sender.send_frame(frame, frame_size)) {
 					was_sending = true;
 					backoff_ms = RETRY_MIN_MS;
 				}
@@ -771,7 +938,7 @@ void Manager::thread_main() {
 		}
 		else {
 			if(was_sending && sender.is_open())
-				sender.send_frame(neutral_frame); // Don't leave buttons held on the 3DS
+				sender.send_frame(neutral_frame, FRAME_SIZE); // Don't leave buttons held on the 3DS
 			was_sending = false;
 			sender.close();
 			backoff_ms = RETRY_MIN_MS;
@@ -779,18 +946,39 @@ void Manager::thread_main() {
 
 		lock.lock();
 		this->status = new_status;
-		this->cv.wait_for(lock, TICK_PERIOD, [this]{ return !this->running; });
+
+		// Fixed-rate schedule (absolute deadlines, so the rate doesn't drift with the time spent sending),
+		// cut short when an input changes.
+		const int rate = std::min(std::max(cfg.send_rate_hz, MIN_SEND_RATE_HZ), MAX_SEND_RATE_HZ);
+		const auto period = std::chrono::microseconds(1000000 / rate);
+		next_tick += period;
+		const auto now = std::chrono::steady_clock::now();
+		if(next_tick < now)
+			next_tick = now; // Fell behind (suspend, slow network call): don't send a burst to catch up
+		const bool woken_by_input = this->cv.wait_until(lock, next_tick, [this]{ return (!this->running) || this->input_dirty; }) && this->running && this->input_dirty;
+		if(woken_by_input) {
+			const auto since = std::chrono::steady_clock::now() - last_loop;
+			if(since < MIN_SEND_GAP) {
+				lock.unlock();
+				std::this_thread::sleep_for(MIN_SEND_GAP - since);
+				lock.lock();
+			}
+			next_tick = std::chrono::steady_clock::now() + period;
+		}
 	}
 
 	// Shutting down: release everything on the 3DS side
 	if(was_sending && sender.is_open()) {
-		uint8_t neutral_frame[FRAME_SIZE];
-		this->build_frame(neutral_frame, true);
+		uint8_t neutral_frame[MOTION_FRAME_SIZE];
+		this->build_frame(neutral_frame, true, MotionSnapshot());
 		lock.unlock();
-		sender.send_frame(neutral_frame);
+		sender.send_frame(neutral_frame, FRAME_SIZE);
 		lock.lock();
 	}
 	this->status = Status::DISABLED;
+	lock.unlock();
+	if(close_motion)
+		close_motion();
 }
 
 }
