@@ -1,6 +1,7 @@
 #include "InputRedirection.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -287,6 +288,7 @@ int save_config(const std::string &path, const Config &config) {
 	file << "right_y_axis=" << config.right_y_axis << std::endl;
 	file << "send_rate_hz=" << config.send_rate_hz << std::endl;
 	file << "motion_enabled=" << config.motion_enabled << std::endl;
+	file << "sdl_buttons=" << config.sdl_buttons << std::endl;
 	file << "gyro_counts_per_dps=" << config.gyro_counts_per_dps << std::endl;
 	file << "accel_counts_per_g=" << config.accel_counts_per_g << std::endl;
 	file << "gyro_deadzone_dps=" << config.gyro_deadzone_dps << std::endl;
@@ -328,6 +330,7 @@ SettingResult apply_config_setting(Config &config, const std::string &key, const
 	if(key == "right_y_axis") return set_int(config.right_y_axis, 0, NUM_JOY_AXES - 1);
 	if(key == "send_rate_hz") return set_int(config.send_rate_hz, MIN_SEND_RATE_HZ, MAX_SEND_RATE_HZ);
 	if(key == "motion_enabled") return set_bool(config.motion_enabled);
+	if(key == "sdl_buttons") return set_bool(config.sdl_buttons);
 	if(key == "gyro_counts_per_dps") return parse_float(value, config.gyro_counts_per_dps, 0.1f, 1000.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
 	if(key == "accel_counts_per_g") return parse_float(value, config.accel_counts_per_g, 1.0f, 30000.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
 	if(key == "gyro_deadzone_dps") return parse_float(value, config.gyro_deadzone_dps, 0.0f, 50.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
@@ -433,6 +436,34 @@ RawState resolve_joystick(const JoystickSnapshot &snapshot, const Config &config
 	apply_deadzone(raw.lx, raw.ly, config.deadzone);
 	apply_deadzone(raw.rx, raw.ry, config.deadzone);
 	return raw;
+}
+
+static std::atomic<uint32_t> sdl_owned_joystick{0}; // bit 31 = valid, then vendor (16 bits), product (16 bits)
+
+void set_sdl_owned_joystick(bool owned, uint16_t vendor, uint16_t product) {
+	sdl_owned_joystick = owned ? (0x80000000u | ((uint32_t)vendor << 16) | product) : 0;
+}
+
+bool is_sdl_owned_joystick(uint16_t vendor, uint16_t product) {
+	return sdl_owned_joystick.load() == (0x80000000u | ((uint32_t)vendor << 16) | product);
+}
+
+// Adds what SDL reads from the controller: buttons are OR'd, and for each stick the larger deflection wins.
+static void merge_sdl_pad(RawState &raw, const MotionSnapshot &motion, const Config &config) {
+	for(int i = 0; i < SLOT_COUNT; i++)
+		if(motion.pad_active[i])
+			raw.active[i] = true;
+	float lx = motion.pad_lx, ly = motion.pad_ly, rx = motion.pad_rx, ry = motion.pad_ry;
+	apply_deadzone(lx, ly, config.deadzone);
+	apply_deadzone(rx, ry, config.deadzone);
+	if((lx * lx + ly * ly) > (raw.lx * raw.lx + raw.ly * raw.ly)) {
+		raw.lx = lx;
+		raw.ly = ly;
+	}
+	if((rx * rx + ry * ry) > (raw.rx * raw.rx + raw.ry * raw.ry)) {
+		raw.rx = rx;
+		raw.ry = ry;
+	}
 }
 
 // Active-low: pressed = 0, released = 1.
@@ -850,6 +881,8 @@ int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const Mot
 		return FRAME_SIZE;
 	}
 	RawState raw = resolve_joystick(this->joy, this->config);
+	if(this->config.sdl_buttons && motion.pad_valid)
+		merge_sdl_pad(raw, motion, this->config);
 	encode_frame(out, raw, this->touch, this->ui_interface_bits, this->config);
 	memcpy(this->last_frame, out, FRAME_SIZE);
 	// Old Luma3DS builds only understand the 20 bytes frame, so the motion part is only added when there is motion
@@ -880,8 +913,9 @@ void Manager::thread_main() {
 		// Sensors are read here, on this thread, right before building the frame: no extra latency and no
 		// dependency on how fast the window is being polled.
 		MotionSnapshot motion;
-		if(poll_motion && cfg.enabled && cfg.motion_enabled && !cfg.ip.empty())
+		if(poll_motion && cfg.enabled && (cfg.motion_enabled || cfg.sdl_buttons) && !cfg.ip.empty())
 			motion = poll_motion();
+		set_sdl_owned_joystick(cfg.sdl_buttons && motion.pad_valid, motion.pad_vendor, motion.pad_product);
 
 		lock.lock();
 		uint8_t frame[MOTION_FRAME_SIZE];
@@ -977,6 +1011,7 @@ void Manager::thread_main() {
 	}
 	this->status = Status::DISABLED;
 	lock.unlock();
+	set_sdl_owned_joystick(false, 0, 0);
 	if(close_motion)
 		close_motion();
 }

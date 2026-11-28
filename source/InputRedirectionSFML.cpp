@@ -15,6 +15,10 @@ JoystickSnapshot take_joystick_snapshot() {
 	for(unsigned int i = 0; i < sf::Joystick::Count; i++) {
 		if(!sf::Joystick::isConnected(i))
 			continue;
+		// The buttons of this one are read through SDL (same layout as its motion sensors): don't read it twice
+		const sf::Joystick::Identification id = sf::Joystick::getIdentification(i);
+		if(ir::is_sdl_owned_joystick((uint16_t)id.vendorId, (uint16_t)id.productId))
+			continue;
 		snap.any_connected = true;
 		const unsigned int num_buttons = std::min<unsigned int>(sf::Joystick::getButtonCount(i), MAX_JOY_BUTTONS);
 		for(unsigned int b = 0; b < num_buttons; b++)

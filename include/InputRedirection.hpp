@@ -88,6 +88,8 @@ struct Config {
 	int send_rate_hz = 120;
 	// Motion sensors (gyroscope/accelerometer of the controller, read through SDL2)
 	bool motion_enabled = true;
+	// Use the buttons and sticks SDL reads from the controller used for motion (instead of SFML for that controller)
+	bool sdl_buttons = true;
 	float gyro_counts_per_dps = 14.375f; // 3DS raw gyro units per degree per second
 	float accel_counts_per_g = 512.0f;   // 3DS raw accelerometer units per g
 	float gyro_deadzone_dps = 0.5f;      // Rates below this are sent as 0 (kills the noise of a resting controller)
@@ -118,6 +120,12 @@ struct MotionSnapshot {
 	bool gyro_valid = false;
 	std::array<float, 3> accel{};
 	std::array<float, 3> gyro{};
+	// Buttons and sticks of the same controller as read by SDL with its standard layout (A, B, X, Y, shoulders,
+	// triggers, D-pad, Start, Back, Guide, sticks), so it works even where SFML can't read the controller.
+	bool pad_valid = false;
+	std::array<bool, SLOT_COUNT> pad_active{};
+	float pad_lx = 0.0f, pad_ly = 0.0f, pad_rx = 0.0f, pad_ry = 0.0f; // -1..1, up is positive (like RawState)
+	uint16_t pad_vendor = 0, pad_product = 0;
 };
 
 // What the joystick backend reports. Merged over all connected joysticks.
@@ -132,6 +140,9 @@ struct JoystickSnapshot {
 MotionSnapshot poll_motion_sdl();
 void close_motion_sdl();
 bool motion_backend_available();
+// Joysticks SDL reads the buttons of are skipped by the SFML backend, so a controller is never read twice.
+void set_sdl_owned_joystick(bool owned, uint16_t vendor, uint16_t product);
+bool is_sdl_owned_joystick(uint16_t vendor, uint16_t product);
 // One line describing what the motion backend is doing/seeing (SDL version, joysticks SDL sees, the controller in
 // use, errors). Thread safe, meant to be printed whenever it changes.
 std::string motion_backend_status();

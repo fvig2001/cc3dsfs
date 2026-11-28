@@ -489,6 +489,45 @@ static void test_manager_input_wakes_sender() {
 	close(rx);
 }
 
+static void test_sdl_pad_buttons() {
+	int rx = open_receiver(); CHECK(rx >= 0); if(rx < 0) return;
+	Manager m;
+	m.set_motion_source([]() {
+		MotionSnapshot s;
+		s.pad_valid = true;
+		s.pad_vendor = 0x057E; s.pad_product = 0x2009;
+		s.pad_active[SLOT_A] = true;
+		s.pad_active[SLOT_ZL] = true;
+		s.pad_lx = 1.0f;
+		return s;
+	}, []() {});
+	Config cfg; cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100; cfg.motion_enabled = false;
+	m.set_config(cfg); m.start();
+	uint8_t f[MOTION_FRAME_SIZE];
+	// Buttons from SDL are sent even with motion turned off, and as a plain 20 bytes frame
+	CHECK(recv_len(rx, f, 1000) == FRAME_SIZE);
+	for(int i = 0; i < 5; i++) recv_len(rx, f, 200);
+	// SLOT_A is the bottom button (Xbox layout) and the default config inverts A/B, so it is the 3DS B (bit 1, active low)
+	CHECK_EQ(rd32(f + 0) & 2, 0);
+	CHECK_EQ(rd32(f + 0) & 1, 1);
+	CHECK(rd32(f + 8) != 0x7FF7FF);               // circle pad moved
+	uint8_t neutral[FRAME_SIZE];
+	encode_frame(neutral, RawState(), TouchState(), 0, cfg);
+	CHECK(rd32(f + 12) != rd32(neutral + 12));    // ZL
+	CHECK(is_sdl_owned_joystick(0x057E, 0x2009)); // SFML must skip this controller
+	CHECK(!is_sdl_owned_joystick(0x057E, 0x2008));
+	// Turned off: nothing from SDL, and SFML gets the controller back
+	cfg.sdl_buttons = false; m.set_config(cfg);
+	usleep(100 * 1000); drain(rx);
+	CHECK(recv_len(rx, f, 500) == FRAME_SIZE);
+	CHECK_EQ(rd32(f + 0) & 2, 2);
+	CHECK_EQ(rd32(f + 8), 0x7FF7FF);
+	CHECK(!is_sdl_owned_joystick(0x057E, 0x2009));
+	m.stop();
+	CHECK(!is_sdl_owned_joystick(0x057E, 0x2009));
+	close(rx);
+}
+
 int main() {
 	test_default_frame(); test_a_clears_bit0(); test_ab_swap(); test_xy_swap(); test_ir_buttons();
 	test_touch_encoding(); test_circle_pad_full_right(); test_cpp_ir();
@@ -496,7 +535,7 @@ int main() {
 	test_touch_offset_and_presets(); test_config_roundtrip(); test_config_garbage();
 	test_parse_ipv4_valid(); test_parse_ipv4_invalid(); test_format_and_step(); test_adjust_ipv4_octet(); test_menu_flow_autosaves_each_step(); test_autosave();
 	test_manager_send_and_touch(); test_manager_reconnect(); test_manager_no_ip();
-	test_axis_map_parse(); test_motion_encoding(); test_motion_config(); test_manager_rate(); test_manager_motion_packets(); test_manager_input_wakes_sender();
+	test_axis_map_parse(); test_motion_encoding(); test_motion_config(); test_manager_rate(); test_manager_motion_packets(); test_manager_input_wakes_sender(); test_sdl_pad_buttons();
 	if(failures == 0) printf("ALL TESTS PASSED\n");
 	else printf("%d FAILURE(S)\n", failures);
 	return failures ? 1 : 0;

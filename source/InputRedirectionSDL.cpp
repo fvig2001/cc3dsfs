@@ -8,7 +8,9 @@
 
 #include <SDL.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <map>
 #include <mutex>
 #include <string>
@@ -61,19 +63,44 @@ std::string sdl_version_text() {
 	return "SDL " + std::to_string((int)linked.major) + "." + std::to_string((int)linked.minor) + "." + std::to_string((int)linked.patch);
 }
 
+const char *controller_type_name(SDL_GameControllerType type) {
+	switch(type) {
+		case SDL_CONTROLLER_TYPE_XBOX360: return "Xbox 360/XInput";
+		case SDL_CONTROLLER_TYPE_XBOXONE: return "Xbox One";
+		case SDL_CONTROLLER_TYPE_PS3: return "PS3";
+		case SDL_CONTROLLER_TYPE_PS4: return "PS4";
+		case SDL_CONTROLLER_TYPE_PS5: return "PS5";
+		case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO: return "Switch Pro";
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+		case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT: return "Joy-Con (L)";
+		case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: return "Joy-Con (R)";
+		case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return "Joy-Con pair";
+#endif
+		case SDL_CONTROLLER_TYPE_VIRTUAL: return "virtual";
+		default: return "generic/unknown";
+	}
+}
+
 std::string describe_joysticks() {
 	const int count = SDL_NumJoysticks();
 	std::string out = sdl_version_text() + " sees " + std::to_string(count) + " joystick(s)";
 	for(int i = 0; i < count; i++) {
 		const char *name = SDL_JoystickNameForIndex(i);
-		out += std::string("; [") + std::to_string(i) + "] '" + ((name != nullptr) ? name : "?") + "'";
+		char ids[32];
+		snprintf(ids, sizeof(ids), "%04X:%04X", (unsigned int)SDL_JoystickGetDeviceVendor(i), (unsigned int)SDL_JoystickGetDeviceProduct(i));
+		out += std::string("; [") + std::to_string(i) + "] '" + ((name != nullptr) ? name : "?") + "' (VID:PID " + ids;
 		if(!SDL_IsGameController(i)) {
-			out += " is not a game controller for SDL (no mapping)";
+			out += ") is not a game controller for SDL (no mapping)";
 			continue;
 		}
+		const SDL_GameControllerType type = SDL_GameControllerTypeForIndex(i);
+		out += std::string(", SDL type: ") + controller_type_name(type) + ")";
 		auto it = state.no_sensors.find(SDL_JoystickGetDeviceInstanceID(i));
-		if(it != state.no_sensors.end())
+		if(it != state.no_sensors.end()) {
 			out += " has no gyroscope/accelerometer";
+			if((type == SDL_CONTROLLER_TYPE_XBOX360) || (type == SDL_CONTROLLER_TYPE_XBOXONE))
+				out += " (it shows up as an Xbox/XInput controller, and those have no motion sensors: set the controller or its dongle to its Switch/Pro Controller mode)";
+		}
 	}
 	return out;
 }
@@ -85,7 +112,12 @@ bool init_sdl() {
 		return false;
 	// Sensors keep reporting while cc3dsfs is not the focused window
 	SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+	// Buttons by position (A = bottom) on every controller, so Nintendo controllers behave like the others
+	SDL_SetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "0");
 	// Joy-Cons are only reachable through HIDAPI on some platforms; these are ignored by SDL if unknown
+	// The Switch Pro/Joy-Con/8BitDo (Switch mode) drivers are the ones that expose gyroscope and accelerometer
+	SDL_SetHint("SDL_JOYSTICK_HIDAPI", "1");
+	SDL_SetHint("SDL_JOYSTICK_HIDAPI_SWITCH", "1");
 	SDL_SetHint("SDL_JOYSTICK_HIDAPI_JOY_CONS", "1");
 	SDL_SetHint("SDL_JOYSTICK_HIDAPI_COMBINE_JOY_CONS", "1");
 	if(SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_SENSOR | SDL_INIT_EVENTS) != 0) {
@@ -174,6 +206,35 @@ MotionSnapshot poll_motion_sdl() {
 	}
 
 	SDL_GameControllerUpdate();
+	out.pad_valid = true;
+	out.pad_vendor = SDL_GameControllerGetVendor(state.controller);
+	out.pad_product = SDL_GameControllerGetProduct(state.controller);
+	{
+		// SDL's standard layout, by position like the default bindings (SLOT_A is the bottom button, as on an Xbox
+		// controller: the invert_ab/invert_xy settings then swap them to the 3DS layout). SDL_GAMECONTROLLER_USE_BUTTON_LABELS
+		// is turned off in init_sdl() so that Nintendo controllers follow the same rule.
+		auto button = [&](SDL_GameControllerButton b) { return SDL_GameControllerGetButton(state.controller, b) != 0; };
+		auto axis = [&](SDL_GameControllerAxis a) { return SDL_GameControllerGetAxis(state.controller, a); };
+		const struct { Slot slot; SDL_GameControllerButton button; } buttons[] = {
+			{SLOT_A, SDL_CONTROLLER_BUTTON_A}, {SLOT_B, SDL_CONTROLLER_BUTTON_B},
+			{SLOT_X, SDL_CONTROLLER_BUTTON_X}, {SLOT_Y, SDL_CONTROLLER_BUTTON_Y},
+			{SLOT_UP, SDL_CONTROLLER_BUTTON_DPAD_UP}, {SLOT_DOWN, SDL_CONTROLLER_BUTTON_DPAD_DOWN},
+			{SLOT_LEFT, SDL_CONTROLLER_BUTTON_DPAD_LEFT}, {SLOT_RIGHT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT},
+			{SLOT_L, SDL_CONTROLLER_BUTTON_LEFTSHOULDER}, {SLOT_R, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER},
+			{SLOT_SELECT, SDL_CONTROLLER_BUTTON_BACK}, {SLOT_START, SDL_CONTROLLER_BUTTON_START},
+			{SLOT_HOME, SDL_CONTROLLER_BUTTON_GUIDE},
+		};
+		for(const auto &entry : buttons)
+			out.pad_active[entry.slot] = button(entry.button);
+		// ZL/ZR are digital buttons on some controllers (reported as a fully pressed trigger) and analog on others
+		out.pad_active[SLOT_ZL] = axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 16384;
+		out.pad_active[SLOT_ZR] = axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 16384;
+		auto norm = [](int16_t value) { return std::min(std::max((float)value / 32767.0f, -1.0f), 1.0f); };
+		out.pad_lx = norm(axis(SDL_CONTROLLER_AXIS_LEFTX));
+		out.pad_ly = -norm(axis(SDL_CONTROLLER_AXIS_LEFTY)); // SDL: down is positive
+		out.pad_rx = norm(axis(SDL_CONTROLLER_AXIS_RIGHTX));
+		out.pad_ry = -norm(axis(SDL_CONTROLLER_AXIS_RIGHTY));
+	}
 	float data[3];
 	if(state.has_gyro && (SDL_GameControllerGetSensorData(state.controller, SDL_SENSOR_GYRO, data, 3) == 0)) {
 		out.gyro_valid = true;
