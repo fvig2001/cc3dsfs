@@ -90,8 +90,11 @@ void Config::set_defaults() {
 	this->right_y_axis = 5;
 	// SDL gyro is (pitch, yaw, roll) and the 3DS wants (roll, pitch, yaw). SDL accel is x right, y up, z towards
 	// the user, and the 3DS lying flat reads +z up and +y away from the user. Signs are unverified, see the README.
-	parse_axis_map("z,x,y", this->gyro_map);
-	parse_axis_map("x,-z,y", this->accel_map);
+	// Checked on a 3DS with Mario 3D Land: SDL's yaw (y) is already the horizontal aim, the game's vertical aim is
+	// the first value (SDL's pitch, x, with the sign flipped) and SDL's roll (z) isn't used by the game.
+	parse_axis_map("y,x,z", this->gyro_map);
+
+	parse_axis_map("y,x,z", this->accel_map);
 	this->gyro_counts_per_dps = 14.375f;
 	this->accel_counts_per_g = 512.0f;
 	this->gyro_deadzone_dps = 0.5f;

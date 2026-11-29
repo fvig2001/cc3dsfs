@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <atomic>
 #include <chrono>
+#include <fstream>
 #include <cmath>
 
 using namespace ir;
@@ -360,19 +361,26 @@ static void test_motion_encoding() {
 	CHECK(encode_motion(out, flat, cfg));
 	CHECK_EQ(rd32(out + 12), MOTION_FLAG_ACCEL);
 	CHECK_EQ(rd16s(out + 0), 0); CHECK_EQ(rd16s(out + 2), 0); CHECK_EQ(rd16s(out + 4), 512);
-	// 1 rad/s of SDL roll (z) becomes 3DS roll (x): 57.2958 dps * 14.375
+	// Default gyro map is -x,z,y. 1 rad/s of SDL roll (z) goes to the second value: 57.2958 dps * 14.375
 	MotionSnapshot spin; spin.gyro_valid = true; spin.gyro = {0.0f, 0.0f, 1.0f};
 	CHECK(encode_motion(out, spin, cfg));
 	CHECK_EQ(rd32(out + 12), MOTION_FLAG_GYRO);
-	CHECK_EQ(rd16s(out + 6), 824); CHECK_EQ(rd16s(out + 8), 0); CHECK_EQ(rd16s(out + 10), 0);
+	CHECK_EQ(rd16s(out + 6), 0); CHECK_EQ(rd16s(out + 8), 824); CHECK_EQ(rd16s(out + 10), 0);
+	// SDL pitch (x) is the first value with its sign flipped, SDL yaw (y) is the third one
+	MotionSnapshot pitch; pitch.gyro_valid = true; pitch.gyro = {1.0f, 0.0f, 0.0f};
+	CHECK(encode_motion(out, pitch, cfg));
+	CHECK_EQ(rd16s(out + 6), -824); CHECK_EQ(rd16s(out + 8), 0); CHECK_EQ(rd16s(out + 10), 0);
+	MotionSnapshot yaw; yaw.gyro_valid = true; yaw.gyro = {0.0f, 1.0f, 0.0f};
+	CHECK(encode_motion(out, yaw, cfg));
+	CHECK_EQ(rd16s(out + 6), 0); CHECK_EQ(rd16s(out + 8), 0); CHECK_EQ(rd16s(out + 10), 824);
 	// Resting noise is zeroed by the deadzone, big values saturate instead of wrapping
 	MotionSnapshot noise; noise.gyro_valid = true; noise.gyro = {0.002f, -0.002f, 0.002f};
 	CHECK(encode_motion(out, noise, cfg));
 	CHECK_EQ(rd16s(out + 6), 0); CHECK_EQ(rd16s(out + 8), 0); CHECK_EQ(rd16s(out + 10), 0);
 	MotionSnapshot huge; huge.gyro_valid = true; huge.gyro = {0.0f, 1000.0f, -1000.0f};
 	CHECK(encode_motion(out, huge, cfg));
-	// Default gyro map is z,x,y: roll = SDL z (-1000), pitch = SDL x (0), yaw = SDL y (+1000)
-	CHECK_EQ(rd16s(out + 6), -32767); CHECK_EQ(rd16s(out + 8), 0); CHECK_EQ(rd16s(out + 10), 32767);
+	// Default gyro map is -x,z,y: first = -SDL x (0), second = SDL z (-1000), third = SDL y (+1000)
+	CHECK_EQ(rd16s(out + 6), 0); CHECK_EQ(rd16s(out + 8), -32767); CHECK_EQ(rd16s(out + 10), 32767);
 	// Both at once
 	MotionSnapshot both = flat; both.gyro_valid = true; both.gyro = spin.gyro;
 	CHECK(encode_motion(out, both, cfg));
@@ -448,7 +456,7 @@ static void test_manager_motion_packets() {
 	CHECK_EQ(rd32(f + 0), 0xFFF); // Base frame is untouched
 	CHECK_EQ(rd32(f + 32), MOTION_FLAG_ACCEL | MOTION_FLAG_GYRO);
 	CHECK_EQ(rd16s(f + 24), 512);
-	CHECK_EQ(rd16s(f + 26), 824);
+	CHECK_EQ(rd16s(f + 28), 824); // SDL roll (z) is the second gyro value
 	uint8_t ext[MOTION_EXT_SIZE];
 	CHECK(m.get_last_motion(ext));
 	// Controller goes away: back to 20 bytes frames
