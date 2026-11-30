@@ -67,6 +67,23 @@ bool can_never_have_sensors(SDL_GameController *controller) {
 	return (type == SDL_CONTROLLER_TYPE_XBOX360) || (type == SDL_CONTROLLER_TYPE_XBOXONE);
 }
 
+// Restarting SDL tears down HIDAPI's Switch driver. On some platforms that also tears down SDL's
+// combined Joy-Con device and the OS can enumerate the two halves separately when it comes back.
+// Keep the retry workaround for other controllers, but never perform that destructive restart while
+// any Joy-Con (left, right, or combined pair) is connected.
+bool is_joycon_controller(SDL_GameController *controller) {
+	const SDL_GameControllerType type = SDL_GameControllerGetType(controller);
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+	if((type == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT) ||
+	   (type == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT) ||
+	   (type == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR))
+		return true;
+#endif
+	const char *name = SDL_GameControllerName(controller);
+	return (name != nullptr) && ((std::string(name).find("Joy-Con") != std::string::npos) ||
+	                            (std::string(name).find("Joy Con") != std::string::npos));
+}
+
 // Wait before restarting SDL to look for sensors again, for the first attempts and then every 5 minutes
 std::chrono::milliseconds restart_delay(int attempt) {
 	static const int seconds[] = {30, 60, 60, 120, 300};
@@ -276,8 +293,19 @@ MotionSnapshot poll_motion_sdl() {
 		scan_for_controller();
 		if(state.controller == nullptr) {
 			bool worth_retrying = false;
-			for(const auto &entry : state.candidates)
+			bool joycon_connected = false;
+			for(const auto &entry : state.candidates) {
 				worth_retrying = worth_retrying || (!can_never_have_sensors(entry.second));
+				joycon_connected = joycon_connected || is_joycon_controller(entry.second);
+			}
+			if(joycon_connected) {
+				// Keep polling the already-open candidate; scan_for_controller() checks its sensor
+				// capabilities again every second. Do not quit/reinitialize SDL just to retry sensors,
+				// because that can destroy the combined Joy-Con pairing.
+				state.next_restart = std::chrono::steady_clock::time_point{};
+				set_status(describe_joysticks() + "; automatic SDL restart suppressed while a Joy-Con is connected to preserve pairing");
+				return out;
+			}
 			if(!worth_retrying) {
 				// Nothing connected, or only controllers that never have sensors: nothing to retry. A controller
 				// showing up is picked up by the scan.

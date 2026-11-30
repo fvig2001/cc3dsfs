@@ -580,6 +580,8 @@ static void test_profile_parse_and_apply() {
 		"motion_gyro_map = x,-y,z\n"
 		"; another comment\n"
 		"deadzone=0.3\n"
+		"bind_a=button:4\n"
+		"motion_enabled=0\n"
 		"ip=1.2.3.4\n"
 		"motion_accel_map=bad\n"
 		"nonsense=1\n"
@@ -593,7 +595,7 @@ static void test_profile_parse_and_apply() {
 	CHECK(pro != NULL);
 	if(pro == NULL) return;
 	CHECK(pro->name == "Nintendo Switch Pro Controller");
-	CHECK_EQ(pro->settings.size(), 5);
+	CHECK_EQ(pro->settings.size(), 7);
 	CHECK(profiles.find(0x054C, 0x0CE6) != NULL);
 	CHECK(profiles.find(0x1234, 0x5678) == NULL);
 
@@ -601,9 +603,11 @@ static void test_profile_parse_and_apply() {
 	cfg.enabled = true; cfg.ip = "9.9.9.9";
 	std::string problems;
 	int applied = ControllerProfiles::apply(*pro, cfg, problems);
-	CHECK_EQ(applied, 2);                                  // gyro map and deadzone
+	CHECK_EQ(applied, 4);                                  // gyro map, deadzone, binding and motion toggle
 	CHECK(format_axis_map(cfg.gyro_map) == "x,-y,z");
 	CHECK(std::fabs(cfg.deadzone - 0.3f) < 0.001f);
+	CHECK(cfg.bindings[SLOT_A].kind == PhysicalInput::BUTTON && cfg.bindings[SLOT_A].index == 4);
+	CHECK(!cfg.motion_enabled);
 	CHECK(cfg.ip == "9.9.9.9");                            // The connection can't be changed by a profile
 	CHECK(problems.find("'ip'") != std::string::npos);
 	CHECK(problems.find("motion_accel_map") != std::string::npos);
@@ -631,6 +635,9 @@ static void test_profile_file_stub_and_reload() {
 	std::string text = read_text_file(path);
 	CHECK(text.find("[057E:2009]") != std::string::npos);
 	CHECK(text.find("# motion_gyro_map=" + format_axis_map(base.gyro_map)) != std::string::npos);
+	CHECK(text.find("# bind_a=" + describe_input(base.bindings[SLOT_A])) != std::string::npos);
+	CHECK(text.find("# bind_touch2=") != std::string::npos);
+	CHECK(text.find("# motion_enabled=") != std::string::npos);
 	CHECK(text.find("Controller profiles for Input Redirection") != std::string::npos);
 	CHECK(!profiles.reload_if_changed());                  // Our own write isn't seen as a change
 	// A second controller is appended and the first one stays

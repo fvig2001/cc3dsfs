@@ -848,6 +848,8 @@ bool ControllerProfiles::add_stub(uint16_t vendor, uint16_t product, const std::
 		file << "# A [VID:PID] section applies while that controller is the one read through SDL, on top of" << std::endl;
 		file << "# input_redirection.cfg. Only write the settings that must be different for that controller." << std::endl;
 		file << "# Any setting of input_redirection.cfg works, except enabled, ip, send_rate_hz and touch_enabled." << std::endl;
+		file << "# This includes every bind_* entry, so each controller can use its own button/axis bindings." << std::endl;
+		file << "# motion_enabled=0 disables sensor data for this controller (the 20-byte button frame is still sent)." << std::endl;
 		file << "# Sections are added automatically the first time a controller is used. The file is read again" << std::endl;
 		file << "# whenever it changes, so there is no need to restart." << std::endl;
 	}
@@ -855,15 +857,31 @@ bool ControllerProfiles::add_stub(uint16_t vendor, uint16_t product, const std::
 	file << "[" << format_vid_pid(vendor, product) << "]" << std::endl;
 	file << "name=" << (name.empty() ? std::string("Unknown controller") : name) << std::endl;
 	file << "# Remove the # in front of a setting to use it for this controller only. Current values:" << std::endl;
-	file << "# motion_gyro_map=" << format_axis_map(effective.gyro_map) << std::endl;
-	file << "# motion_accel_map=" << format_axis_map(effective.accel_map) << std::endl;
+	// Keep this list in sync with save_config()/apply_config_setting(). All mapping-related settings,
+	// especially bind_*, belong in the controller profile so different pads can have different layouts.
+	file << "# invert_y=" << effective.invert_y << std::endl;
+	file << "# invert_ab=" << effective.invert_ab << std::endl;
+	file << "# invert_xy=" << effective.invert_xy << std::endl;
+	file << "# deadzone=" << effective.deadzone << std::endl;
+	file << "# touch_offset_x=" << effective.touch_offset_x << std::endl;
+	file << "# touch_offset_y=" << effective.touch_offset_y << std::endl;
+	file << "# touch1_x=" << effective.touch1_x << std::endl;
+	file << "# touch1_y=" << effective.touch1_y << std::endl;
+	file << "# touch2_x=" << effective.touch2_x << std::endl;
+	file << "# touch2_y=" << effective.touch2_y << std::endl;
+	file << "# left_x_axis=" << effective.left_x_axis << std::endl;
+	file << "# left_y_axis=" << effective.left_y_axis << std::endl;
+	file << "# right_x_axis=" << effective.right_x_axis << std::endl;
+	file << "# right_y_axis=" << effective.right_y_axis << std::endl;
+	file << "# motion_enabled=" << effective.motion_enabled << std::endl;
+	file << "# sdl_buttons=" << effective.sdl_buttons << std::endl;
 	file << "# gyro_counts_per_dps=" << effective.gyro_counts_per_dps << std::endl;
 	file << "# accel_counts_per_g=" << effective.accel_counts_per_g << std::endl;
 	file << "# gyro_deadzone_dps=" << effective.gyro_deadzone_dps << std::endl;
-	file << "# deadzone=" << effective.deadzone << std::endl;
-	file << "# invert_ab=" << effective.invert_ab << std::endl;
-	file << "# invert_xy=" << effective.invert_xy << std::endl;
-	file << "# invert_y=" << effective.invert_y << std::endl;
+	file << "# motion_gyro_map=" << format_axis_map(effective.gyro_map) << std::endl;
+	file << "# motion_accel_map=" << format_axis_map(effective.accel_map) << std::endl;
+	for(int i = 0; i < SLOT_COUNT; i++)
+		file << "# bind_" << slot_names[i] << "=" << describe_input(effective.bindings[i]) << std::endl;
 	file.flush();
 	if(!file.good())
 		return false;
