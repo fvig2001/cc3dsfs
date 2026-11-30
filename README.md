@@ -195,6 +195,7 @@ DONE applied=1 failed=1
 
 **Which settings:** the same names and values as in the layout `.cfg` files (the files saved by the *Save* option of the menu are a good reference).
 - Per window settings start with `top_`, `bot_` or `joint_`, followed by the name: `bot_fullscreen`, `top_have_titlebar`, `joint_scale`, `bot_vsync`, `top_rot`, ...
+- Startup window overrides are also supported: `pos_x_both`, `pos_y_both`, `scaling_both`, `enabled_both`; and the corresponding `_top` and `_low` forms. These update the joint, top and bottom windows respectively. For example, `cc3dsfs --update_settings pos_x_both=0 pos_y_both=0` moves the joint window to `(0, 0)`. Scaling follows the startup argument range (1–45), and enabled accepts `1` or `0`. These position overrides are transient and are not saved in layout profiles.
 - Global ones: `split`, `requested_3d`, `interleaved_3d`, `do_ratio_cycling`, `fixed_output_framerate`, `target_fixed_output_framerate`, and the audio ones: `volume`, `mute`, `audio_mode`, `audio_output_type`, `audio_output_device_name`, ...
 - Input Redirection settings start with `ir_` followed by the name used in `input_redirection.cfg`: `ir_ip`, `ir_enabled`, `ir_touch_enabled`, `ir_invert_y`, `ir_invert_ab`, `ir_invert_xy`, `ir_deadzone`, `ir_bind_home`, ... `ir_ip` takes an IPv4 address or a hostname, and an empty value clears it. Bad addresses such as `192.168.1` or `999.1.1.1` are refused.
 - Settings about the capture hardware (battery, scan lists, capture formats, ...) are refused: they are only loaded from files.

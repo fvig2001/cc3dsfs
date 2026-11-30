@@ -761,6 +761,14 @@ static std::string layout_state_text(FrontendData *frontend_data, CaptureStatus 
 	std::string out = save_screen_info("top_", frontend_data->top_screen->m_info);
 	out += save_screen_info("bot_", frontend_data->bot_screen->m_info);
 	out += save_screen_info("joint_", frontend_data->joint_screen->m_info);
+	// Startup-only window overrides are not part of layout files, but must be
+	// included here so --update_settings can detect position changes and reload.
+	out += "top_initial_pos_x=" + std::to_string(frontend_data->top_screen->m_info.initial_pos_x) + "\n";
+	out += "top_initial_pos_y=" + std::to_string(frontend_data->top_screen->m_info.initial_pos_y) + "\n";
+	out += "bot_initial_pos_x=" + std::to_string(frontend_data->bot_screen->m_info.initial_pos_x) + "\n";
+	out += "bot_initial_pos_y=" + std::to_string(frontend_data->bot_screen->m_info.initial_pos_y) + "\n";
+	out += "joint_initial_pos_x=" + std::to_string(frontend_data->joint_screen->m_info.initial_pos_x) + "\n";
+	out += "joint_initial_pos_y=" + std::to_string(frontend_data->joint_screen->m_info.initial_pos_y) + "\n";
 	out += "interleaved_3d=" + std::to_string(frontend_data->display_data.interleaved_3d) + "\n";
 	out += "do_ratio_cycling=" + std::to_string(frontend_data->display_data.do_ratio_cycling) + "\n";
 	out += "fixed_output_framerate=" + std::to_string(frontend_data->display_data.fixed_output_framerate) + "\n";
@@ -772,6 +780,35 @@ static std::string layout_state_text(FrontendData *frontend_data, CaptureStatus 
 static bool apply_external_layout_setting(const std::string &key, const std::string &value, FrontendData *frontend_data, AudioData *audio_data, CaptureStatus *capture_status, std::string &error) {
 	bool loaded_3d_request = false; // Only matters when loading a whole file
 	try {
+		// These names mirror the startup command-line overrides. Unlike layout
+		// settings, window positions are transient and are not stored in profiles.
+		struct WindowOverrideTarget { const char *suffix; ScreenInfo *info; };
+		WindowOverrideTarget targets[] = {
+			{"both", &frontend_data->joint_screen->m_info},
+			{"top", &frontend_data->top_screen->m_info},
+			{"low", &frontend_data->bot_screen->m_info}
+		};
+		for(const WindowOverrideTarget &target : targets) {
+			if(key == "pos_x_" + std::string(target.suffix)) {
+				target.info->initial_pos_x = std::stoi(value);
+				return true;
+			}
+			if(key == "pos_y_" + std::string(target.suffix)) {
+				target.info->initial_pos_y = std::stoi(value);
+				return true;
+			}
+			if(key == "scaling_" + std::string(target.suffix)) {
+				const double scaling = std::stod(value);
+				// Match override_set_data_to_screen_info(): out-of-range values are ignored.
+				if((scaling >= MIN_WINDOW_SCALING_VALUE) && (scaling <= MAX_WINDOW_SCALING_VALUE))
+					target.info->scaling = scaling;
+				return true;
+			}
+			if(key == "enabled_" + std::string(target.suffix)) {
+				target.info->window_enabled = (std::stoi(value) != 0);
+				return true;
+			}
+		}
 		if(load_layout_display_line(key, value, frontend_data->top_screen->m_info, frontend_data->bot_screen->m_info, frontend_data->joint_screen->m_info, frontend_data->display_data, audio_data, capture_status, loaded_3d_request))
 			return true;
 	}
@@ -1496,6 +1533,8 @@ int main(int argc, char **argv) {
 		ActualConsoleOutText("  --update_settings name=value ...");
 		ActualConsoleOutText("                    Changes settings of a cc3dsfs which is already running, e.g.");
 		ActualConsoleOutText("                    --update_settings bot_fullscreen=0 bot_have_titlebar=1 ir_ip=192.168.1.50");
+		ActualConsoleOutText("                    Also supports pos_x_both/top/low, pos_y_both/top/low,");
+		ActualConsoleOutText("                    scaling_both/top/low and enabled_both/top/low.");
 		ActualConsoleOutText("  --control_port N  Local port used by --update_settings (default 47951). 0 turns it off.");
 		ActualConsoleOutText("  --ir_debug        Prints which controller buttons/axes are pressed (to find the numbers for bindings).");
 		#ifdef RASPI
