@@ -162,6 +162,17 @@ Everything in `/tmp` is gone after a reboot, so the copy has to be done again ea
 - **Buttons and sticks through SDL:** the controller SDL uses for motion also provides its buttons and sticks through SDL's standard layout (by position: `A` is the bottom button on every controller, so the usual `invert_ab`/`invert_xy` settings apply), and SFML then skips that controller so it isn't read twice. This fixes controllers SFML can't read once SDL's HIDAPI driver owns them. `sdl_buttons=0` turns it off. Other controllers still come from SFML and the bindings below.
 - **Settings** (in `input_redirection.cfg` or as `ir_<name>` on the command line): `send_rate_hz`, `motion_enabled`, `sdl_buttons`, `gyro_counts_per_dps` (default 14.375), `accel_counts_per_g` (default 512), `gyro_deadzone_dps` (default 0.5), `motion_gyro_map` (default `-x,z,y`: the three gyro values sent are SDL's pitch with the sign flipped, SDL's roll, and SDL's yaw; chosen from tests in Mario 3D Land, where the first value drives the vertical aim and the third one the horizontal aim; flip a sign in the map if a direction is reversed), `motion_accel_map` (default `x,-z,y`). A `-` flips the sign of an axis.
 - **Calibrating:** the axis maps, signs and scales are a first guess. Run with `ir_debug` and watch the `IR debug: motion` lines (raw 3DS units, twice per second) while tilting/rotating the controller, then edit the maps until the 3DS reacts correctly.
+- **Controllers that report no sensors at first:** a controller found without gyroscope/accelerometer is kept open and checked again every second, and if nothing reports sensors after 30 seconds, SDL's joystick part is restarted (the same as restarting the program, which is what fixes a Switch Pro controller connected over Bluetooth whose driver didn't finish setting up). The next attempts are 1 minute later (twice), then 2 minutes later, then every 5 minutes. Controllers that can never have sensors (Xbox/XInput ones) are not retried. The `IR motion:` line tells what it is doing.
+- **Controller profiles:** settings that only apply to one controller, chosen automatically by the VID:PID of the controller SDL uses, in `input_redirection_controllers.cfg` (next to `input_redirection.cfg`):
+
+```
+[057E:2009]
+name=Nintendo Switch Pro Controller
+motion_gyro_map=-x,z,y
+gyro_deadzone_dps=1
+```
+
+  They are applied on top of `input_redirection.cfg`, so only list what must be different for that controller. Any setting of `input_redirection.cfg` works except `enabled`, `ip`, `send_rate_hz` and `touch_enabled`. The first time a controller is used, a section for it is added to the file with the current values as comments, so there is something to edit. The file is read again when it changes, there is no need to restart, and the console prints an `IR controller profile:` line telling which profile is in use (and ignored lines, if any). The 8BitDo Ultimate 2 in Switch mode shows up as a Switch Pro Controller (`057E:2009`), like a real one.
 - On Linux, Joy-Cons need the `hid-nintendo` kernel driver (or SDL's HIDAPI Joy-Con support) so that SDL can see their sensors.
 
 ## Changing settings while running (`--update_settings`)

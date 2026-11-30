@@ -353,6 +353,8 @@ static void test_axis_map_parse() {
 
 static void test_motion_encoding() {
 	Config cfg;
+	parse_axis_map("-x,z,y", cfg.gyro_map);  // The tests below are about this map, whatever the default is
+	parse_axis_map("x,-z,y", cfg.accel_map);
 	uint8_t out[MOTION_EXT_SIZE];
 	MotionSnapshot none;
 	CHECK(!encode_motion(out, none, cfg));
@@ -450,6 +452,7 @@ static void test_manager_motion_packets() {
 		return s;
 	}, []() { closed = true; });
 	Config cfg; cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100;
+	parse_axis_map("-x,z,y", cfg.gyro_map); parse_axis_map("x,-z,y", cfg.accel_map); // Not the defaults: this test is about the frame
 	m.set_config(cfg); m.start();
 	uint8_t f[MOTION_FRAME_SIZE];
 	CHECK(recv_len(rx, f, 1000) == MOTION_FRAME_SIZE);
@@ -536,6 +539,187 @@ static void test_sdl_pad_buttons() {
 	close(rx);
 }
 
+// ---- Controller profiles ----
+static void write_text_file(const char *path, const std::string &text) {
+	std::ofstream f(path, std::ios::trunc);
+	f << text;
+}
+
+static std::string read_text_file(const char *path) {
+	std::ifstream f(path);
+	std::stringstream b;
+	b << f.rdbuf();
+	return b.str();
+}
+
+static void test_vid_pid() {
+	uint16_t v = 0, p = 0;
+	CHECK(parse_vid_pid("057E:2009", v, p)); CHECK_EQ(v, 0x057E); CHECK_EQ(p, 0x2009);
+	CHECK(parse_vid_pid(" 0x2dc8 : 0x3106 ", v, p)); CHECK_EQ(v, 0x2DC8); CHECK_EQ(p, 0x3106);
+	CHECK(parse_vid_pid("54c:ce6", v, p)); CHECK_EQ(v, 0x54C); CHECK_EQ(p, 0xCE6);
+	CHECK(!parse_vid_pid("057E", v, p));
+	CHECK(!parse_vid_pid("057E:", v, p));
+	CHECK(!parse_vid_pid("12345:1", v, p));
+	CHECK(!parse_vid_pid("zz:1", v, p));
+	CHECK(format_vid_pid(0x57E, 0x2009) == "057E:2009");
+	CHECK(format_vid_pid(0xA, 0xB) == "000A:000B");
+	CHECK(is_profile_setting_allowed("motion_gyro_map"));
+	CHECK(is_profile_setting_allowed("deadzone"));
+	CHECK(!is_profile_setting_allowed("ip"));
+	CHECK(!is_profile_setting_allowed("enabled"));
+	CHECK(!is_profile_setting_allowed("send_rate_hz"));
+	CHECK(!is_profile_setting_allowed("touch_enabled"));
+}
+
+static void test_profile_parse_and_apply() {
+	ControllerProfiles profiles;
+	profiles.parse_text(
+		"# comment\n"
+		"[057E:2009]\n"
+		"name = Nintendo Switch Pro Controller\n"
+		"motion_gyro_map = x,-y,z\n"
+		"; another comment\n"
+		"deadzone=0.3\n"
+		"ip=1.2.3.4\n"
+		"motion_accel_map=bad\n"
+		"nonsense=1\n"
+		"\n"
+		"[054c:0ce6]\n"
+		"name=DualSense\n"
+		"gyro_deadzone_dps=2\n"
+		"[not a section]\n"
+		"motion_enabled=0\n");
+	const ControllerProfile *pro = profiles.find(0x057E, 0x2009);
+	CHECK(pro != NULL);
+	if(pro == NULL) return;
+	CHECK(pro->name == "Nintendo Switch Pro Controller");
+	CHECK_EQ(pro->settings.size(), 5);
+	CHECK(profiles.find(0x054C, 0x0CE6) != NULL);
+	CHECK(profiles.find(0x1234, 0x5678) == NULL);
+
+	Config base; Config cfg = base;
+	cfg.enabled = true; cfg.ip = "9.9.9.9";
+	std::string problems;
+	int applied = ControllerProfiles::apply(*pro, cfg, problems);
+	CHECK_EQ(applied, 2);                                  // gyro map and deadzone
+	CHECK(format_axis_map(cfg.gyro_map) == "x,-y,z");
+	CHECK(std::fabs(cfg.deadzone - 0.3f) < 0.001f);
+	CHECK(cfg.ip == "9.9.9.9");                            // The connection can't be changed by a profile
+	CHECK(problems.find("'ip'") != std::string::npos);
+	CHECK(problems.find("motion_accel_map") != std::string::npos);
+	CHECK(problems.find("nonsense") != std::string::npos);
+	// The other controller only changes what it lists
+	Config cfg2 = base;
+	CHECK_EQ(ControllerProfiles::apply(*profiles.find(0x054C, 0x0CE6), cfg2, problems), 1);
+	CHECK(problems.empty());
+	CHECK(std::fabs(cfg2.gyro_deadzone_dps - 2.0f) < 0.001f);
+	CHECK(cfg2.gyro_map == base.gyro_map);
+}
+
+static void test_profile_file_stub_and_reload() {
+	const char *path = "/tmp/ir_profiles_test.cfg";
+	unlink(path);
+	ControllerProfiles profiles;
+	profiles.set_path(path);
+	CHECK(!profiles.reload_if_changed());                  // No file yet
+	CHECK(profiles.find(0x57E, 0x2009) == NULL);
+	Config base;
+	CHECK(profiles.add_stub(0x57E, 0x2009, "Nintendo Switch Pro Controller", base));
+	const ControllerProfile *p = profiles.find(0x57E, 0x2009);
+	CHECK(p != NULL);
+	if(p) { CHECK(p->name == "Nintendo Switch Pro Controller"); CHECK_EQ(p->settings.size(), 0); } // Only comments
+	std::string text = read_text_file(path);
+	CHECK(text.find("[057E:2009]") != std::string::npos);
+	CHECK(text.find("# motion_gyro_map=" + format_axis_map(base.gyro_map)) != std::string::npos);
+	CHECK(text.find("Controller profiles for Input Redirection") != std::string::npos);
+	CHECK(!profiles.reload_if_changed());                  // Our own write isn't seen as a change
+	// A second controller is appended and the first one stays
+	CHECK(profiles.add_stub(0x54C, 0xCE6, "", base));
+	CHECK(profiles.find(0x57E, 0x2009) != NULL);
+	CHECK(profiles.find(0x54C, 0xCE6) != NULL);
+	CHECK(read_text_file(path).find("name=Unknown controller") != std::string::npos);
+	// The user edits the file: picked up
+	write_text_file(path, "[057E:2009]\nname=Edited\nmotion_gyro_map=z,y,x\nmotion_accel_map=z,y,x\n");
+	CHECK(profiles.reload_if_changed());
+	p = profiles.find(0x57E, 0x2009);
+	CHECK(p != NULL);
+	if(p) { CHECK(p->name == "Edited"); CHECK_EQ(p->settings.size(), 2); }
+	CHECK(profiles.find(0x54C, 0xCE6) == NULL);
+	// Unwritable location
+	ControllerProfiles bad; bad.set_path("/nonexistent_dir_for_test/profiles.cfg");
+	CHECK(!bad.add_stub(1, 2, "x", base));
+	unlink(path);
+}
+
+static void test_manager_profiles() {
+	const char *path = "/tmp/ir_profiles_manager_test.cfg";
+	unlink(path);
+	int rx = open_receiver(); CHECK(rx >= 0); if(rx < 0) return;
+	Manager m;
+	static std::atomic<uint16_t> pad_vendor{0x057E};
+	pad_vendor = 0x057E;
+	m.set_motion_source([]() {
+		MotionSnapshot s;
+		s.pad_valid = true;
+		s.pad_vendor = pad_vendor; s.pad_product = 0x2009;
+		snprintf(s.pad_name, sizeof(s.pad_name), "Test Pad");
+		s.gyro_valid = true; s.gyro = {1.0f, 0.5f, 0.25f};
+		return s;
+	}, []() {});
+	m.set_profiles_path(path);
+	Config cfg; cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100; cfg.sdl_buttons = false;
+	m.set_config(cfg); m.start();
+
+	uint8_t expected_base[MOTION_EXT_SIZE], expected_profile[MOTION_EXT_SIZE];
+	MotionSnapshot probe; probe.gyro_valid = true; probe.gyro = {1.0f, 0.5f, 0.25f};
+	CHECK(encode_motion(expected_base, probe, cfg));
+	Config with_profile = cfg; CHECK(apply_config_setting(with_profile, "motion_gyro_map", "x,y,z") == SettingResult::APPLIED);
+	CHECK(encode_motion(expected_profile, probe, with_profile));
+	CHECK(memcmp(expected_base + 6, expected_profile + 6, 6) != 0); // The test needs the two to differ
+
+	uint8_t f[MOTION_FRAME_SIZE];
+	// First use of a controller: a section is added to the file, and nothing is overridden yet
+	CHECK(recv_len(rx, f, 1000) == MOTION_FRAME_SIZE);
+	for(int i = 0; i < 5; i++) recv_len(rx, f, 200);
+	CHECK(memcmp(f + FRAME_SIZE + 6, expected_base + 6, 6) == 0);
+	CHECK(read_text_file(path).find("[057E:2009]") != std::string::npos);
+	CHECK(read_text_file(path).find("name=Test Pad") != std::string::npos);
+	CHECK(m.get_profile_status().find("added a section") != std::string::npos);
+	// The user sets something for this controller: used without restarting
+	write_text_file(path, "[057E:2009]\nname=Test Pad\nmotion_gyro_map=x,y,z\n");
+	bool profile_in_use = false;
+	for(int i = 0; i < 400 && !profile_in_use; i++) {
+		if(recv_len(rx, f, 200) == MOTION_FRAME_SIZE)
+			profile_in_use = (memcmp(f + FRAME_SIZE + 6, expected_profile + 6, 6) == 0);
+	}
+	CHECK(profile_in_use);
+	CHECK(m.get_profile_status().find("1 setting(s) applied") != std::string::npos);
+	// Another controller doesn't get that profile
+	pad_vendor = 0x1234;
+	bool back_to_base = false;
+	for(int i = 0; i < 400 && !back_to_base; i++) {
+		if(recv_len(rx, f, 200) == MOTION_FRAME_SIZE)
+			back_to_base = (memcmp(f + FRAME_SIZE + 6, expected_base + 6, 6) == 0);
+	}
+	CHECK(back_to_base);
+	CHECK(read_text_file(path).find("[1234:2009]") != std::string::npos);
+	// Changing the general settings still works under a profile (the profile only overrides what it lists)
+	pad_vendor = 0x057E;
+	cfg.gyro_counts_per_dps = 2.0f * cfg.gyro_counts_per_dps; m.set_config(cfg);
+	with_profile.gyro_counts_per_dps = cfg.gyro_counts_per_dps;
+	uint8_t expected_scaled[MOTION_EXT_SIZE];
+	CHECK(encode_motion(expected_scaled, probe, with_profile));
+	bool scaled = false;
+	for(int i = 0; i < 400 && !scaled; i++) {
+		if(recv_len(rx, f, 200) == MOTION_FRAME_SIZE)
+			scaled = (memcmp(f + FRAME_SIZE + 6, expected_scaled + 6, 6) == 0);
+	}
+	CHECK(scaled);
+	m.stop();
+	close(rx);
+	unlink(path);
+}
+
 int main() {
 	test_default_frame(); test_a_clears_bit0(); test_ab_swap(); test_xy_swap(); test_ir_buttons();
 	test_touch_encoding(); test_circle_pad_full_right(); test_cpp_ir();
@@ -544,6 +728,7 @@ int main() {
 	test_parse_ipv4_valid(); test_parse_ipv4_invalid(); test_format_and_step(); test_adjust_ipv4_octet(); test_menu_flow_autosaves_each_step(); test_autosave();
 	test_manager_send_and_touch(); test_manager_reconnect(); test_manager_no_ip();
 	test_axis_map_parse(); test_motion_encoding(); test_motion_config(); test_manager_rate(); test_manager_motion_packets(); test_manager_input_wakes_sender(); test_sdl_pad_buttons();
+	test_vid_pid(); test_profile_parse_and_apply(); test_profile_file_stub_and_reload(); test_manager_profiles();
 	if(failures == 0) printf("ALL TESTS PASSED\n");
 	else printf("%d FAILURE(S)\n", failures);
 	return failures ? 1 : 0;

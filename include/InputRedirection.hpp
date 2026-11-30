@@ -13,9 +13,12 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace ir {
 
@@ -126,6 +129,7 @@ struct MotionSnapshot {
 	std::array<bool, SLOT_COUNT> pad_active{};
 	float pad_lx = 0.0f, pad_ly = 0.0f, pad_rx = 0.0f, pad_ry = 0.0f; // -1..1, up is positive (like RawState)
 	uint16_t pad_vendor = 0, pad_product = 0;
+	char pad_name[64] = {0}; // Name of the controller as SDL reports it
 };
 
 // What the joystick backend reports. Merged over all connected joysticks.
@@ -203,6 +207,50 @@ private:
 	Impl *impl;
 };
 
+// Controller profiles: settings that only apply while a given controller (identified by its USB VID:PID) is the
+// one read through SDL, on top of input_redirection.cfg. They live in their own file, input_redirection_controllers.cfg:
+//   [057E:2009]
+//   name=Nintendo Switch Pro Controller
+//   motion_gyro_map=-x,z,y
+// Any setting of input_redirection.cfg can be used, except the ones about the connection (enabled, ip,
+// send_rate_hz, touch_enabled). A controller without a section gets one added automatically the first time
+// it is used (with the settings as comments), so there is something to edit.
+struct ControllerProfile {
+	uint16_t vendor = 0;
+	uint16_t product = 0;
+	std::string name;
+	std::vector<std::pair<std::string, std::string>> settings;
+};
+
+std::string format_vid_pid(uint16_t vendor, uint16_t product); // "057E:2009"
+bool parse_vid_pid(const std::string &text, uint16_t &vendor, uint16_t &product);
+// Whether a setting can be given in a controller profile
+bool is_profile_setting_allowed(const std::string &key);
+
+class ControllerProfiles {
+public:
+	void set_path(const std::string &path);
+	const std::string &get_path() const { return this->path; }
+	// Reads the file if it is new or changed since the last time. Returns true if it was (re)read.
+	bool reload_if_changed();
+	const ControllerProfile *find(uint16_t vendor, uint16_t product) const;
+	// Adds a section for the controller to the file (and to memory), with the effective settings as comments.
+	// Returns false if the file could not be written.
+	bool add_stub(uint16_t vendor, uint16_t product, const std::string &name, const Config &effective);
+	// Applies the profile on top of the config. Returns the number of settings applied; problems (unknown or
+	// refused settings, bad values) are described in `problems`.
+	static int apply(const ControllerProfile &profile, Config &config, std::string &problems);
+	// Used by tests
+	void parse_text(const std::string &text);
+
+private:
+	std::string path;
+	std::map<uint32_t, ControllerProfile> profiles;
+	bool loaded_once = false;
+	int64_t loaded_mtime = 0;
+	int64_t loaded_size = -1;
+};
+
 enum class Status {
 	DISABLED,   // Turned off in the settings
 	NO_HOST_SET, // Enabled, but no IP/host was set
@@ -232,6 +280,10 @@ public:
 	// Where the motion samples come from. Called from the sender thread, so the backend can keep thread-bound state.
 	// Set before start(). close_fn is called from the same thread when the sender stops.
 	void set_motion_source(std::function<MotionSnapshot()> poll_fn, std::function<void()> close_fn);
+	// File with the controller profiles (empty = no profiles). Set before start().
+	void set_profiles_path(const std::string &path);
+	// What the profile system did last (which profile is in use, one was added, problems in the file...)
+	std::string get_profile_status() const;
 	void update_joystick(const JoystickSnapshot &snapshot);
 	JoystickSnapshot get_joystick_snapshot() const;
 	void get_last_frame(uint8_t out[FRAME_SIZE]) const; // Last frame built for sending (debugging)
@@ -251,7 +303,7 @@ public:
 private:
 	void thread_main();
 	// Returns the number of bytes to send (FRAME_SIZE, or MOTION_FRAME_SIZE if there is motion data)
-	int build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const MotionSnapshot &motion);
+	int build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const MotionSnapshot &motion, const Config &cfg);
 
 	mutable std::mutex mtx;
 	std::mutex save_mtx; // Keeps two saves from writing the file at the same time
@@ -269,6 +321,9 @@ private:
 	bool input_dirty = false; // Something changed: send now instead of waiting for the next tick
 	std::function<MotionSnapshot()> motion_poll;
 	std::function<void()> motion_close;
+	std::string profiles_path;
+	std::string profile_status = "no controller read through SDL yet";
+	uint32_t config_revision = 0; // Bumped every time the config changes
 	Status status = Status::DISABLED;
 	Status last_reported_status = Status::DISABLED;
 	std::atomic<bool> touch_redirect_active{false};

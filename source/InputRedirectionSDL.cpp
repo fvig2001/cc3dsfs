@@ -43,9 +43,40 @@ struct SdlMotionState {
 	bool has_gyro = false;
 	bool has_accel = false;
 	std::chrono::steady_clock::time_point next_scan{};
-	// Joysticks already opened and found without motion sensors, so rescanning doesn't reopen them every second
-	std::map<SDL_JoystickID, std::string> no_sensors;
+	// Controllers opened while looking for one with motion sensors. They are kept open and checked again at every
+	// scan, because some of them (Switch Pro controllers over Bluetooth, for example) only report their sensors a
+	// little after being connected, or not at all when SDL's driver didn't finish setting them up.
+	std::map<SDL_JoystickID, SDL_GameController *> candidates;
+	// SDL only sets a controller's driver up when SDL starts or when the controller connects, so when nothing
+	// reports sensors for a while the joystick part of SDL is restarted, which is the same as restarting the
+	// program (and that is what fixed it by hand). The delay grows with every attempt.
+	std::chrono::steady_clock::time_point next_restart{};
+	std::chrono::steady_clock::time_point last_restart{};
+	int restart_count = 0;
 };
+
+#ifdef CC3DSFS_SDL_RETRY_TIME_DIVISOR
+#define RESTART_QUIET_MS (5000 / CC3DSFS_SDL_RETRY_TIME_DIVISOR)
+#else
+#define RESTART_QUIET_MS 5000
+#endif
+
+// Controllers that can't have motion sensors, so there is no point in restarting SDL for them
+bool can_never_have_sensors(SDL_GameController *controller) {
+	const SDL_GameControllerType type = SDL_GameControllerGetType(controller);
+	return (type == SDL_CONTROLLER_TYPE_XBOX360) || (type == SDL_CONTROLLER_TYPE_XBOXONE);
+}
+
+// Wait before restarting SDL to look for sensors again, for the first attempts and then every 5 minutes
+std::chrono::milliseconds restart_delay(int attempt) {
+	static const int seconds[] = {30, 60, 60, 120, 300};
+	int value = seconds[std::min(attempt, (int)(sizeof(seconds) / sizeof(seconds[0])) - 1)];
+	int divisor = 1;
+#ifdef CC3DSFS_SDL_RETRY_TIME_DIVISOR
+	divisor = CC3DSFS_SDL_RETRY_TIME_DIVISOR; // Only for tests, to not wait minutes
+#endif
+	return std::chrono::milliseconds((value * 1000) / divisor);
+}
 
 SdlMotionState state;
 
@@ -55,6 +86,12 @@ void close_controller() {
 	state.controller = nullptr;
 	state.instance_id = -1;
 	state.has_gyro = state.has_accel = false;
+}
+
+void close_candidates() {
+	for(auto &entry : state.candidates)
+		SDL_GameControllerClose(entry.second);
+	state.candidates.clear();
 }
 
 std::string sdl_version_text() {
@@ -95,12 +132,16 @@ std::string describe_joysticks() {
 		}
 		const SDL_GameControllerType type = SDL_GameControllerTypeForIndex(i);
 		out += std::string(", SDL type: ") + controller_type_name(type) + ")";
-		auto it = state.no_sensors.find(SDL_JoystickGetDeviceInstanceID(i));
-		if(it != state.no_sensors.end()) {
-			out += " has no gyroscope/accelerometer";
+		auto it = state.candidates.find(SDL_JoystickGetDeviceInstanceID(i));
+		if(it != state.candidates.end()) {
+			out += " has no gyroscope/accelerometer (yet)";
 			if((type == SDL_CONTROLLER_TYPE_XBOX360) || (type == SDL_CONTROLLER_TYPE_XBOXONE))
 				out += " (it shows up as an Xbox/XInput controller, and those have no motion sensors: set the controller or its dongle to its Switch/Pro Controller mode)";
 		}
+	}
+	if(!state.candidates.empty() && (state.next_restart != std::chrono::steady_clock::time_point{})) {
+		const auto left = std::chrono::duration_cast<std::chrono::seconds>(state.next_restart - std::chrono::steady_clock::now()).count();
+		out += "; checking again, and restarting SDL in " + std::to_string(std::max<long long>(left, 0)) + " s if there are still no sensors (attempt " + std::to_string(state.restart_count + 1) + ")";
 	}
 	return out;
 }
@@ -129,39 +170,60 @@ bool init_sdl() {
 	return true;
 }
 
-// Opens the first controller that has a gyroscope and/or an accelerometer
+// Selects the first controller that has a gyroscope and/or an accelerometer. Controllers without sensors stay open
+// as candidates and are looked at again at the next scan.
 void scan_for_controller() {
 	const int count = SDL_NumJoysticks();
 	for(int i = 0; i < count; i++) {
 		if(!SDL_IsGameController(i))
 			continue;
 		const SDL_JoystickID instance_id = SDL_JoystickGetDeviceInstanceID(i);
-		if(state.no_sensors.find(instance_id) != state.no_sensors.end())
-			continue;
-		SDL_GameController *candidate = SDL_GameControllerOpen(i);
-		if(candidate == nullptr) {
-			state.no_sensors[instance_id] = std::string("could not be opened: ") + SDL_GetError();
-			continue;
+		SDL_GameController *candidate = nullptr;
+		auto known = state.candidates.find(instance_id);
+		if(known != state.candidates.end())
+			candidate = known->second;
+		else {
+			candidate = SDL_GameControllerOpen(i);
+			if(candidate == nullptr)
+				continue;
+			state.candidates[instance_id] = candidate;
 		}
 		const bool gyro = SDL_GameControllerHasSensor(candidate, SDL_SENSOR_GYRO) == SDL_TRUE;
 		const bool accel = SDL_GameControllerHasSensor(candidate, SDL_SENSOR_ACCEL) == SDL_TRUE;
-		if(!gyro && !accel) {
-			state.no_sensors[instance_id] = "no sensors";
-			SDL_GameControllerClose(candidate);
+		if(!gyro && !accel)
 			continue;
-		}
 		if(gyro)
 			SDL_GameControllerSetSensorEnabled(candidate, SDL_SENSOR_GYRO, SDL_TRUE);
 		if(accel)
 			SDL_GameControllerSetSensorEnabled(candidate, SDL_SENSOR_ACCEL, SDL_TRUE);
+		// This one is used from now on: it is not a candidate anymore and the others are not needed
+		state.candidates.erase(instance_id);
+		close_candidates();
 		state.controller = candidate;
-		state.instance_id = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(candidate));
+		state.instance_id = instance_id;
 		state.has_gyro = gyro;
 		state.has_accel = accel;
+		state.restart_count = 0;
+		state.next_restart = std::chrono::steady_clock::time_point{};
 		const char *name = SDL_GameControllerName(candidate);
 		set_status(sdl_version_text() + ": using '" + ((name != nullptr) ? name : "?") + "' (gyroscope: " + yes_no(gyro) + ", accelerometer: " + yes_no(accel) + ")");
 		return;
 	}
+}
+
+// Restarts the joystick part of SDL, so the drivers set the controllers up again from scratch
+void restart_sdl() {
+	close_candidates();
+	close_controller();
+	if(state.initialized)
+		SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_SENSOR | SDL_INIT_EVENTS);
+	state.initialized = false;
+	state.restart_count++;
+	state.last_restart = std::chrono::steady_clock::now();
+	state.next_restart = std::chrono::steady_clock::time_point{};
+	state.next_scan = std::chrono::steady_clock::time_point{};
+	if(init_sdl())
+		set_status(sdl_version_text() + ": restarted SDL to look for controller sensors again (attempt " + std::to_string(state.restart_count) + ")");
 }
 
 }
@@ -186,8 +248,21 @@ MotionSnapshot poll_motion_sdl() {
 			close_controller();
 			set_status(sdl_version_text() + ": the controller was disconnected, waiting for another one with motion sensors");
 		}
-		if((event.type == SDL_CONTROLLERDEVICEADDED) || (event.type == SDL_CONTROLLERDEVICEREMOVED))
-			state.no_sensors.clear(); // Devices changed: check them again
+		if(event.type == SDL_CONTROLLERDEVICEREMOVED) {
+			auto gone = state.candidates.find(event.cdevice.which);
+			if(gone != state.candidates.end()) {
+				SDL_GameControllerClose(gone->second);
+				state.candidates.erase(gone);
+			}
+		}
+		if((event.type == SDL_CONTROLLERDEVICEADDED) || (event.type == SDL_CONTROLLERDEVICEREMOVED)) {
+			// Devices changed: start the waiting over for the new set of controllers. Right after restarting SDL, it
+			// announces the controllers it already had again, and that must not reset the attempts.
+			if(std::chrono::steady_clock::now() - state.last_restart > std::chrono::milliseconds(RESTART_QUIET_MS)) {
+				state.restart_count = 0;
+				state.next_restart = std::chrono::steady_clock::time_point{};
+			}
+		}
 		if(event.type == SDL_JOYDEVICEADDED)
 			state.next_scan = std::chrono::steady_clock::time_point{};
 	}
@@ -200,6 +275,22 @@ MotionSnapshot poll_motion_sdl() {
 		state.next_scan = now + std::chrono::seconds(1);
 		scan_for_controller();
 		if(state.controller == nullptr) {
+			bool worth_retrying = false;
+			for(const auto &entry : state.candidates)
+				worth_retrying = worth_retrying || (!can_never_have_sensors(entry.second));
+			if(!worth_retrying) {
+				// Nothing connected, or only controllers that never have sensors: nothing to retry. A controller
+				// showing up is picked up by the scan.
+				state.next_restart = std::chrono::steady_clock::time_point{};
+			}
+			else if(state.next_restart == std::chrono::steady_clock::time_point{}) {
+				state.next_restart = now + restart_delay(state.restart_count);
+			}
+			else if(now >= state.next_restart) {
+				// Controllers are there but still report no sensors: set the drivers up again
+				restart_sdl();
+				return out;
+			}
 			set_status(describe_joysticks() + "; waiting for a controller with a gyroscope or accelerometer");
 			return out;
 		}
@@ -209,6 +300,10 @@ MotionSnapshot poll_motion_sdl() {
 	out.pad_valid = true;
 	out.pad_vendor = SDL_GameControllerGetVendor(state.controller);
 	out.pad_product = SDL_GameControllerGetProduct(state.controller);
+	{
+		const char *pad_name = SDL_GameControllerName(state.controller);
+		snprintf(out.pad_name, sizeof(out.pad_name), "%s", (pad_name != nullptr) ? pad_name : "");
+	}
 	{
 		// SDL's standard layout, by position like the default bindings (SLOT_A is the bottom button, as on an Xbox
 		// controller: the invert_ab/invert_xy settings then swap them to the 3DS layout). SDL_GAMECONTROLLER_USE_BUTTON_LABELS

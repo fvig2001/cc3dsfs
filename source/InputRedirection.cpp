@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -699,6 +700,200 @@ void UdpSender::close() {
 }
 
 // ---------------------------------------------------------------------------
+// Controller profiles
+// ---------------------------------------------------------------------------
+
+std::string format_vid_pid(uint16_t vendor, uint16_t product) {
+	char text[16];
+	snprintf(text, sizeof(text), "%04X:%04X", (unsigned int)vendor, (unsigned int)product);
+	return text;
+}
+
+bool parse_vid_pid(const std::string &text, uint16_t &vendor, uint16_t &product) {
+	std::string clean;
+	for(char c : text)
+		if(c != ' ' && c != '\t')
+			clean += c;
+	const size_t colon = clean.find(':');
+	if(colon == std::string::npos)
+		return false;
+	auto parse_hex = [](std::string part, uint16_t &out) {
+		if(part.size() > 2 && part[0] == '0' && (part[1] == 'x' || part[1] == 'X'))
+			part = part.substr(2);
+		if(part.empty() || part.size() > 4)
+			return false;
+		unsigned int value = 0;
+		for(char c : part) {
+			value <<= 4;
+			if(c >= '0' && c <= '9') value |= (unsigned int)(c - '0');
+			else if(c >= 'a' && c <= 'f') value |= (unsigned int)(c - 'a' + 10);
+			else if(c >= 'A' && c <= 'F') value |= (unsigned int)(c - 'A' + 10);
+			else return false;
+		}
+		out = (uint16_t)value;
+		return true;
+	};
+	uint16_t v = 0, p = 0;
+	if(!parse_hex(clean.substr(0, colon), v) || !parse_hex(clean.substr(colon + 1), p))
+		return false;
+	vendor = v;
+	product = p;
+	return true;
+}
+
+bool is_profile_setting_allowed(const std::string &key) {
+	// The connection to the 3DS is not something that depends on the controller
+	return (key != "enabled") && (key != "ip") && (key != "send_rate_hz") && (key != "touch_enabled");
+}
+
+static std::string trim_text(const std::string &text) {
+	const size_t first = text.find_first_not_of(" \t\r\n");
+	if(first == std::string::npos)
+		return "";
+	const size_t last = text.find_last_not_of(" \t\r\n");
+	return text.substr(first, last - first + 1);
+}
+
+static bool get_file_stamp(const std::string &path, int64_t &mtime, int64_t &size) {
+	struct stat st;
+	if(stat(path.c_str(), &st) != 0)
+		return false;
+	mtime = (int64_t)st.st_mtime;
+	size = (int64_t)st.st_size;
+	return true;
+}
+
+void ControllerProfiles::set_path(const std::string &new_path) {
+	this->path = new_path;
+	this->profiles.clear();
+	this->loaded_once = false;
+	this->loaded_mtime = 0;
+	this->loaded_size = -1;
+}
+
+void ControllerProfiles::parse_text(const std::string &text) {
+	this->profiles.clear();
+	std::istringstream stream(text);
+	std::string line;
+	ControllerProfile *current = NULL;
+	while(std::getline(stream, line)) {
+		line = trim_text(line);
+		if(line.empty() || line[0] == '#' || line[0] == ';')
+			continue;
+		if(line[0] == '[') {
+			current = NULL;
+			const size_t close = line.find(']');
+			uint16_t vendor, product;
+			if((close == std::string::npos) || (!parse_vid_pid(line.substr(1, close - 1), vendor, product)))
+				continue;
+			ControllerProfile &profile = this->profiles[((uint32_t)vendor << 16) | product];
+			profile.vendor = vendor;
+			profile.product = product;
+			profile.settings.clear();
+			current = &profile;
+			continue;
+		}
+		if(current == NULL)
+			continue;
+		const size_t eq = line.find('=');
+		if(eq == std::string::npos)
+			continue;
+		const std::string key = trim_text(line.substr(0, eq));
+		const std::string value = trim_text(line.substr(eq + 1));
+		if(key == "name")
+			current->name = value;
+		else
+			current->settings.push_back({key, value});
+	}
+}
+
+bool ControllerProfiles::reload_if_changed() {
+	if(this->path.empty())
+		return false;
+	int64_t mtime = 0, size = -1;
+	const bool exists = get_file_stamp(this->path, mtime, size);
+	const int64_t known_size = exists ? size : -1;
+	if(this->loaded_once && ((!exists) ? (this->loaded_size < 0) : ((mtime == this->loaded_mtime) && (size == this->loaded_size))))
+		return false;
+	const bool had_file = this->loaded_once && (this->loaded_size >= 0);
+	this->loaded_once = true;
+	this->loaded_mtime = exists ? mtime : 0;
+	this->loaded_size = known_size;
+	if(!exists) {
+		this->profiles.clear();
+		return had_file; // A file that was there is gone: that is a change. No file at all is not.
+	}
+	std::ifstream file(this->path);
+	std::stringstream buffer;
+	buffer << file.rdbuf();
+	this->parse_text(buffer.str());
+	return true;
+}
+
+const ControllerProfile *ControllerProfiles::find(uint16_t vendor, uint16_t product) const {
+	auto it = this->profiles.find(((uint32_t)vendor << 16) | product);
+	return (it == this->profiles.end()) ? NULL : &it->second;
+}
+
+bool ControllerProfiles::add_stub(uint16_t vendor, uint16_t product, const std::string &name, const Config &effective) {
+	if(this->path.empty())
+		return false;
+	int64_t mtime, size;
+	const bool existed = get_file_stamp(this->path, mtime, size) && (size > 0);
+	std::ofstream file(this->path, std::ios::app);
+	if(!file)
+		return false;
+	if(!existed) {
+		file << "# Controller profiles for Input Redirection." << std::endl;
+		file << "# A [VID:PID] section applies while that controller is the one read through SDL, on top of" << std::endl;
+		file << "# input_redirection.cfg. Only write the settings that must be different for that controller." << std::endl;
+		file << "# Any setting of input_redirection.cfg works, except enabled, ip, send_rate_hz and touch_enabled." << std::endl;
+		file << "# Sections are added automatically the first time a controller is used. The file is read again" << std::endl;
+		file << "# whenever it changes, so there is no need to restart." << std::endl;
+	}
+	file << std::endl;
+	file << "[" << format_vid_pid(vendor, product) << "]" << std::endl;
+	file << "name=" << (name.empty() ? std::string("Unknown controller") : name) << std::endl;
+	file << "# Remove the # in front of a setting to use it for this controller only. Current values:" << std::endl;
+	file << "# motion_gyro_map=" << format_axis_map(effective.gyro_map) << std::endl;
+	file << "# motion_accel_map=" << format_axis_map(effective.accel_map) << std::endl;
+	file << "# gyro_counts_per_dps=" << effective.gyro_counts_per_dps << std::endl;
+	file << "# accel_counts_per_g=" << effective.accel_counts_per_g << std::endl;
+	file << "# gyro_deadzone_dps=" << effective.gyro_deadzone_dps << std::endl;
+	file << "# deadzone=" << effective.deadzone << std::endl;
+	file << "# invert_ab=" << effective.invert_ab << std::endl;
+	file << "# invert_xy=" << effective.invert_xy << std::endl;
+	file << "# invert_y=" << effective.invert_y << std::endl;
+	file.flush();
+	if(!file.good())
+		return false;
+	file.close();
+	// Reading it back also records the new size/time, so this is not seen as an external change
+	this->loaded_once = false;
+	this->reload_if_changed();
+	return true;
+}
+
+int ControllerProfiles::apply(const ControllerProfile &profile, Config &config, std::string &problems) {
+	int applied = 0;
+	problems.clear();
+	for(const auto &setting : profile.settings) {
+		if(!is_profile_setting_allowed(setting.first)) {
+			problems += (problems.empty() ? "" : ", ") + std::string("'") + setting.first + "' can't be set per controller";
+			continue;
+		}
+		const SettingResult result = apply_config_setting(config, setting.first, setting.second);
+		if(result == SettingResult::APPLIED)
+			applied++;
+		else if(result == SettingResult::UNKNOWN_KEY)
+			problems += (problems.empty() ? "" : ", ") + std::string("unknown setting '") + setting.first + "'";
+		else
+			problems += (problems.empty() ? "" : ", ") + std::string("bad value '") + setting.second + "' for '" + setting.first + "'";
+	}
+	return applied;
+}
+
+// ---------------------------------------------------------------------------
 // Manager: owns the sender thread (configurable rate) and the reconnection logic
 // ---------------------------------------------------------------------------
 
@@ -742,6 +937,7 @@ Config Manager::get_config() const {
 void Manager::set_config(const Config &new_config) {
 	std::lock_guard<std::mutex> lock(this->mtx);
 	this->config = new_config;
+	this->config_revision++;
 	this->touch_redirect_active = new_config.enabled && new_config.touch_enabled;
 	if(!this->touch_redirect_active)
 		this->touch.pressed = false;
@@ -781,6 +977,16 @@ void Manager::set_motion_source(std::function<MotionSnapshot()> poll_fn, std::fu
 	std::lock_guard<std::mutex> lock(this->mtx);
 	this->motion_poll = poll_fn;
 	this->motion_close = close_fn;
+}
+
+void Manager::set_profiles_path(const std::string &path) {
+	std::lock_guard<std::mutex> lock(this->mtx);
+	this->profiles_path = path;
+}
+
+std::string Manager::get_profile_status() const {
+	std::lock_guard<std::mutex> lock(this->mtx);
+	return this->profile_status;
 }
 
 void Manager::update_joystick(const JoystickSnapshot &snapshot) {
@@ -877,19 +1083,19 @@ bool Manager::consume_status_change(Status &new_status, std::string &text) {
 	return true;
 }
 
-int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const MotionSnapshot &motion) {
-	// Caller holds mtx
+int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const MotionSnapshot &motion, const Config &cfg) {
+	// Caller holds mtx. cfg is the config with the profile of the controller in use applied.
 	if(neutral) {
-		encode_frame(out, RawState(), TouchState(), 0, this->config);
+		encode_frame(out, RawState(), TouchState(), 0, cfg);
 		return FRAME_SIZE;
 	}
-	RawState raw = resolve_joystick(this->joy, this->config);
-	if(this->config.sdl_buttons && motion.pad_valid)
-		merge_sdl_pad(raw, motion, this->config);
-	encode_frame(out, raw, this->touch, this->ui_interface_bits, this->config);
+	RawState raw = resolve_joystick(this->joy, cfg);
+	if(cfg.sdl_buttons && motion.pad_valid)
+		merge_sdl_pad(raw, motion, cfg);
+	encode_frame(out, raw, this->touch, this->ui_interface_bits, cfg);
 	memcpy(this->last_frame, out, FRAME_SIZE);
 	// Old Luma3DS builds only understand the 20 bytes frame, so the motion part is only added when there is motion
-	this->last_motion_valid = this->config.motion_enabled && encode_motion(out + FRAME_SIZE, motion, this->config);
+	this->last_motion_valid = cfg.motion_enabled && encode_motion(out + FRAME_SIZE, motion, cfg);
 	if(this->last_motion_valid) {
 		memcpy(this->last_motion, out + FRAME_SIZE, MOTION_EXT_SIZE);
 		return MOTION_FRAME_SIZE;
@@ -909,8 +1115,17 @@ void Manager::thread_main() {
 	std::unique_lock<std::mutex> lock(this->mtx);
 	const std::function<MotionSnapshot()> poll_motion = this->motion_poll;
 	const std::function<void()> close_motion = this->motion_close;
+	ControllerProfiles profiles;
+	profiles.set_path(this->profiles_path);
+	// What the effective config was computed from, so it is only recomputed when one of these changes
+	Config profile_cfg;
+	uint32_t profile_cfg_key = 0;       // (vendor << 16) | product of the controller, 0 = none
+	uint32_t profile_cfg_revision = 0;
+	bool profile_cfg_valid = false;
+	auto next_profile_check = std::chrono::steady_clock::now();
 	while(this->running) {
 		const Config cfg = this->config;
+		const uint32_t cfg_revision = this->config_revision;
 		lock.unlock();
 
 		// Sensors are read here, on this thread, right before building the frame: no extra latency and no
@@ -920,11 +1135,60 @@ void Manager::thread_main() {
 			motion = poll_motion();
 		set_sdl_owned_joystick(cfg.sdl_buttons && motion.pad_valid, motion.pad_vendor, motion.pad_product);
 
+		// Settings of the controller in use (by VID:PID) on top of the general ones
+		Config effective = cfg;
+		std::string new_profile_status;
+		if(!profiles.get_path().empty()) {
+			const uint32_t key = motion.pad_valid ? (((uint32_t)motion.pad_vendor << 16) | motion.pad_product) : 0;
+			const auto now_check = std::chrono::steady_clock::now();
+			bool file_changed = false;
+			if(now_check >= next_profile_check) {
+				// stat() on the file twice a second is nothing, and edits show up without restarting
+				file_changed = profiles.reload_if_changed();
+				next_profile_check = now_check + std::chrono::milliseconds(500);
+			}
+			if((!profile_cfg_valid) || (key != profile_cfg_key) || (cfg_revision != profile_cfg_revision) || file_changed) {
+				profile_cfg = cfg;
+				if(key == 0) {
+					new_profile_status = "no controller read through SDL: using the general settings";
+				}
+				else {
+					const std::string id = format_vid_pid(motion.pad_vendor, motion.pad_product);
+					const ControllerProfile *profile = profiles.find(motion.pad_vendor, motion.pad_product);
+					if(profile == NULL) {
+						if(profiles.add_stub(motion.pad_vendor, motion.pad_product, motion.pad_name, cfg)) {
+							new_profile_status = "added a section for '" + std::string(motion.pad_name) + "' (" + id + ") to " + profiles.get_path() + ": it uses the general settings until you change it";
+							profile = profiles.find(motion.pad_vendor, motion.pad_product);
+						}
+						else
+							new_profile_status = "could not write " + profiles.get_path() + " to add a section for " + id;
+					}
+					if(profile != NULL) {
+						std::string problems;
+						const int applied = ControllerProfiles::apply(*profile, profile_cfg, problems);
+						if(new_profile_status.empty() || (applied > 0)) {
+							new_profile_status = "controller '" + std::string(motion.pad_name) + "' (" + id + "): profile with " + std::to_string(applied) + " setting(s) applied";
+							if(applied == 0)
+								new_profile_status += " (nothing to override: the general settings are used)";
+						}
+						if(!problems.empty())
+							new_profile_status += "; ignored: " + problems;
+					}
+				}
+				profile_cfg_key = key;
+				profile_cfg_revision = cfg_revision;
+				profile_cfg_valid = true;
+			}
+			effective = profile_cfg;
+		}
+
 		lock.lock();
+		if(!new_profile_status.empty())
+			this->profile_status = new_profile_status;
 		uint8_t frame[MOTION_FRAME_SIZE];
 		uint8_t neutral_frame[MOTION_FRAME_SIZE];
-		const int frame_size = this->build_frame(frame, false, motion);
-		this->build_frame(neutral_frame, true, MotionSnapshot());
+		const int frame_size = this->build_frame(frame, false, motion, effective);
+		this->build_frame(neutral_frame, true, MotionSnapshot(), effective);
 		this->input_dirty = false;
 		lock.unlock();
 
@@ -1007,7 +1271,7 @@ void Manager::thread_main() {
 	// Shutting down: release everything on the 3DS side
 	if(was_sending && sender.is_open()) {
 		uint8_t neutral_frame[MOTION_FRAME_SIZE];
-		this->build_frame(neutral_frame, true, MotionSnapshot());
+		this->build_frame(neutral_frame, true, MotionSnapshot(), this->config);
 		lock.unlock();
 		sender.send_frame(neutral_frame, FRAME_SIZE);
 		lock.lock();

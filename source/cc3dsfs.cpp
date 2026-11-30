@@ -894,8 +894,11 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 	if((!skip_io) && (!override_data.recovery_mode))
 		ir_manager.load(ir_cfg_path);
 	// Changes made from the Input Redirection menus are saved to the same file right away
-	if(!skip_io)
+	if(!skip_io) {
 		ir_manager.set_autosave_path(ir_cfg_path);
+		// Settings that only apply to a given controller (by VID:PID), added automatically when one is first used
+		ir_manager.set_profiles_path(get_base_path(false) + "input_redirection_controllers.cfg");
+	}
 	if(override_data.ir_ip != "") {
 		ir::Config ir_config = ir_manager.get_config();
 		ir_config.ip = override_data.ir_ip;
@@ -1127,6 +1130,12 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 			if(ir_motion_status != ir_motion_status_prev) {
 				ir_motion_status_prev = ir_motion_status;
 				ActualConsoleOutText("IR motion: " + ir_motion_status);
+			}
+			static std::string ir_profile_status_prev;
+			const std::string ir_profile_status = ir_manager.get_profile_status();
+			if(ir_profile_status != ir_profile_status_prev) {
+				ir_profile_status_prev = ir_profile_status;
+				ActualConsoleOutText("IR controller profile: " + ir_profile_status);
 			}
 		}
 		if(override_data.ir_debug) {
