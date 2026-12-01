@@ -28,7 +28,8 @@ static const char* const slot_names[SLOT_COUNT] = {
 	"l", "r", "select", "start",
 	"zl", "zr",
 	"home", "power", "power_long",
-	"touch1", "touch2"
+	"touch1", "touch2",
+	"l3", "r3"
 };
 
 const char* slot_name(Slot slot) {
@@ -78,7 +79,9 @@ void Config::set_defaults() {
 	this->bindings[SLOT_DOWN] = axis_input(false, 7);
 	this->bindings[SLOT_ZL] = axis_input(true, 2);     // Z (left trigger)
 	this->bindings[SLOT_ZR] = axis_input(true, 3);     // R (right trigger)
-	this->bindings[SLOT_HOME] = button_input(8);     // guide	
+	this->bindings[SLOT_HOME] = button_input(8);     // guide
+	this->bindings[SLOT_L3] = button_input(9);  // Left stick click (not used by the 3DS): right click of the virtual mouse, motion data switch
+	this->bindings[SLOT_R3] = button_input(10); // Right stick click: left click of the virtual mouse, switch of the virtual mouse
 	this->invert_y = false;
 	this->invert_ab = true;
 	this->invert_xy = true;
@@ -293,6 +296,14 @@ int save_config(const std::string &path, const Config &config) {
 	file << "send_rate_hz=" << config.send_rate_hz << std::endl;
 	file << "motion_enabled=" << config.motion_enabled << std::endl;
 	file << "sdl_buttons=" << config.sdl_buttons << std::endl;
+	file << "send_gyro=" << config.send_gyro << std::endl;
+	file << "send_accel=" << config.send_accel << std::endl;
+	file << "controller_mode=" << (config.all_controllers ? "all" : "active") << std::endl;
+	file << "joycon_pair=" << format_joycon_pair(config.joycon_pair) << std::endl;
+	file << "virtual_mouse=" << config.virtual_mouse << std::endl;
+	file << "virtual_mouse_right_click=" << config.virtual_mouse_right_click << std::endl;
+	file << "mouse_toggle_seconds=" << config.mouse_toggle_seconds << std::endl;
+	file << "virtual_mouse_speed=" << config.virtual_mouse_speed << std::endl;
 	file << "gyro_counts_per_dps=" << config.gyro_counts_per_dps << std::endl;
 	file << "accel_counts_per_g=" << config.accel_counts_per_g << std::endl;
 	file << "gyro_deadzone_dps=" << config.gyro_deadzone_dps << std::endl;
@@ -335,6 +346,19 @@ SettingResult apply_config_setting(Config &config, const std::string &key, const
 	if(key == "send_rate_hz") return set_int(config.send_rate_hz, MIN_SEND_RATE_HZ, MAX_SEND_RATE_HZ);
 	if(key == "motion_enabled") return set_bool(config.motion_enabled);
 	if(key == "sdl_buttons") return set_bool(config.sdl_buttons);
+	if(key == "send_gyro") return set_bool(config.send_gyro);
+	if(key == "send_accel") return set_bool(config.send_accel);
+	if(key == "controller_mode") {
+		if(value == "all") config.all_controllers = true;
+		else if(value == "active") config.all_controllers = false;
+		else return SettingResult::BAD_VALUE;
+		return SettingResult::APPLIED;
+	}
+	if(key == "joycon_pair") return parse_joycon_pair(value, config.joycon_pair) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
+	if(key == "virtual_mouse") return set_bool(config.virtual_mouse);
+	if(key == "mouse_toggle_seconds") return parse_float(value, config.mouse_toggle_seconds, 0.5f, 30.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
+	if(key == "virtual_mouse_right_click") return set_bool(config.virtual_mouse_right_click);
+	if(key == "virtual_mouse_speed") return parse_float(value, config.virtual_mouse_speed, 0.1f, 10.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
 	if(key == "gyro_counts_per_dps") return parse_float(value, config.gyro_counts_per_dps, 0.1f, 1000.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
 	if(key == "accel_counts_per_g") return parse_float(value, config.accel_counts_per_g, 1.0f, 30000.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
 	if(key == "gyro_deadzone_dps") return parse_float(value, config.gyro_deadzone_dps, 0.0f, 50.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
@@ -342,6 +366,9 @@ SettingResult apply_config_setting(Config &config, const std::string &key, const
 	if(key == "motion_accel_map") return parse_axis_map(value, config.accel_map) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
 	if(key.compare(0, 5, "bind_") == 0) {
 		std::string name = key.substr(5);
+		// Earlier versions called the stick clicks special1 and special2
+		if(name == "special1") name = "l3";
+		else if(name == "special2") name = "r3";
 		for(int slot = 0; slot < SLOT_COUNT; slot++) {
 			if(name == slot_names[slot]) {
 				PhysicalInput input;
@@ -601,14 +628,14 @@ bool encode_motion(uint8_t out[MOTION_EXT_SIZE], const MotionSnapshot &motion, c
 	uint32_t flags = 0;
 	int16_t accel[3] = {0, 0, 0};
 	int16_t gyro[3] = {0, 0, 0};
-	if(motion.accel_valid) {
+	if(motion.accel_valid && config.send_accel) {
 		for(int i = 0; i < 3; i++) {
 			const float g = (config.accel_map.sign[i] * motion.accel[config.accel_map.src[i]]) / 9.80665f;
 			accel[i] = to_counts(g * config.accel_counts_per_g);
 		}
 		flags |= MOTION_FLAG_ACCEL;
 	}
-	if(motion.gyro_valid) {
+	if(motion.gyro_valid && config.send_gyro) {
 		for(int i = 0; i < 3; i++) {
 			float dps = (config.gyro_map.sign[i] * motion.gyro[config.gyro_map.src[i]]) * 57.2957795f;
 			if(std::fabs(dps) < config.gyro_deadzone_dps)
@@ -739,6 +766,69 @@ bool parse_vid_pid(const std::string &text, uint16_t &vendor, uint16_t &product)
 	vendor = v;
 	product = p;
 	return true;
+}
+
+
+static bool parse_joycon_selector(const std::string &text, JoyconSelector &out) {
+	std::string clean;
+	for(char c : text)
+		if(c != ' ' && c != '\t')
+			clean += c;
+	JoyconSelector selector;
+	if(!clean.empty() && (clean[0] == '#')) {
+		// A joystick number, 0 to 15 (SFML has 8 joysticks, but better not to depend on it)
+		const std::string digits = clean.substr(1);
+		if(digits.empty() || digits.size() > 2)
+			return false;
+		int index = 0;
+		for(char c : digits) {
+			if(c < '0' || c > '9')
+				return false;
+			index = (index * 10) + (c - '0');
+		}
+		if(index > 15)
+			return false;
+		selector.by_index = true;
+		selector.index = index;
+	}
+	else if(!parse_vid_pid(clean, selector.vendor, selector.product))
+		return false;
+	out = selector;
+	return true;
+}
+
+static std::string format_joycon_selector(const JoyconSelector &selector) {
+	return selector.by_index ? ("#" + std::to_string(selector.index)) : format_vid_pid(selector.vendor, selector.product);
+}
+
+bool parse_joycon_pair(const std::string &text, JoyconPair &out) {
+	std::string clean;
+	for(char c : text)
+		if(c != ' ' && c != '\t')
+			clean += (char)std::tolower((unsigned char)c);
+	JoyconPair pair;
+	if(clean == "none")
+		pair.mode = JoyconPair::NONE;
+	else if(clean == "auto")
+		pair.mode = JoyconPair::AUTO;
+	else {
+		const size_t comma = clean.find(',');
+		if(comma == std::string::npos)
+			return false;
+		if(!parse_joycon_selector(clean.substr(0, comma), pair.left) || !parse_joycon_selector(clean.substr(comma + 1), pair.right))
+			return false;
+		pair.mode = JoyconPair::MANUAL;
+	}
+	out = pair;
+	return true;
+}
+
+std::string format_joycon_pair(const JoyconPair &pair) {
+	switch(pair.mode) {
+		case JoyconPair::NONE: return "none";
+		case JoyconPair::AUTO: return "auto";
+		default: return format_joycon_selector(pair.left) + "," + format_joycon_selector(pair.right);
+	}
 }
 
 bool is_profile_setting_allowed(const std::string &key) {
@@ -973,15 +1063,27 @@ bool Manager::update_config_and_save(const Config &new_config) {
 	return this->save(path) == 0;
 }
 
-void Manager::set_motion_source(std::function<MotionSnapshot()> poll_fn, std::function<void()> close_fn) {
+void Manager::set_motion_source(std::function<MotionSnapshot()> poll_fn, std::function<void()> close_fn, std::function<void(bool, bool)> configure_fn) {
 	std::lock_guard<std::mutex> lock(this->mtx);
 	this->motion_poll = poll_fn;
 	this->motion_close = close_fn;
+	this->motion_configure = configure_fn;
 }
 
 void Manager::set_profiles_path(const std::string &path) {
 	std::lock_guard<std::mutex> lock(this->mtx);
 	this->profiles_path = path;
+}
+
+bool Manager::consume_motion_poll_stats(double &average_us, double &maximum_us) {
+	std::lock_guard<std::mutex> lock(this->mtx);
+	if(this->motion_poll_count == 0)
+		return false;
+	average_us = this->motion_poll_total_us / this->motion_poll_count;
+	maximum_us = this->motion_poll_max_us;
+	this->motion_poll_total_us = this->motion_poll_max_us = 0.0;
+	this->motion_poll_count = 0;
+	return true;
 }
 
 std::string Manager::get_profile_status() const {
@@ -1083,15 +1185,504 @@ bool Manager::consume_status_change(Status &new_status, std::string &text) {
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// Virtual mouse and motion data switch (R3 / L3)
+// ---------------------------------------------------------------------------
+
+void Manager::set_mouse_backend(MouseBackend *backend) {
+	std::lock_guard<std::mutex> lock(this->mouse_mtx);
+	this->mouse_backend.reset(backend);
+	this->mouse_backend_open = false;
+}
+
+bool Manager::is_mouse_mode_active() const {
+	std::lock_guard<std::mutex> lock(this->mouse_mtx);
+	return this->mouse_mode_active;
+}
+
+bool Manager::is_motion_turned_off() const {
+	return this->motion_user_off.load();
+}
+
+bool Manager::consume_notification(std::string &text, int &kind) {
+	std::lock_guard<std::mutex> lock(this->mouse_mtx);
+	if(this->notifications.empty())
+		return false;
+	text = this->notifications.front().text;
+	kind = this->notifications.front().kind;
+	this->notifications.erase(this->notifications.begin());
+	return true;
+}
+
+// Caller holds mouse_mtx
+void Manager::notify(const std::string &text, int kind) {
+	if(this->notifications.size() >= 8)
+		this->notifications.erase(this->notifications.begin());
+	this->notifications.push_back({text, kind});
+}
+
+void Manager::set_mouse_area(int x, int y, int width, int height, int desktop_width, int desktop_height) {
+	std::lock_guard<std::mutex> lock(this->mouse_mtx);
+	this->mouse_area.valid = (width > 0) && (height > 0) && (desktop_width > 1) && (desktop_height > 1);
+	this->mouse_area.x = x;
+	this->mouse_area.y = y;
+	this->mouse_area.width = width;
+	this->mouse_area.height = height;
+	this->mouse_area.desktop_width = desktop_width;
+	this->mouse_area.desktop_height = desktop_height;
+	this->mouse_area.time = std::chrono::steady_clock::now();
+}
+
+void Manager::set_mouse_actual_position(int x, int y) {
+	std::lock_guard<std::mutex> lock(this->mouse_mtx);
+	this->actual_pointer.valid = true;
+	this->actual_pointer.x = x;
+	this->actual_pointer.y = y;
+	this->actual_pointer.time = std::chrono::steady_clock::now();
+}
+
+static const double MOUSE_MAX_STEP_SECONDS = 0.05;
+static const double MOUSE_TAP_SECONDS = 0.06;           // A click lasts this long at least: the 3DS is told 100+ times per second
+static const float MOUSE_STICK_MOVING = 0.4f;           // Stick tilt that means "moving", not just the wobble of pressing it
+static const double MOUSE_AREA_STALE_SECONDS = 0.5;     // The window stopped telling where the screen is
+static const double MOUSE_MISMATCH_SECONDS = 0.25;      // The cursor was somewhere else for this long: something else moved it
+static const int MOUSE_POSITION_TOLERANCE = 3;          // Pixels
+static const double MOUSE_FALLBACK_WIDTH = 320.0;       // Speed reference when the screen size is unknown (3DS bottom screen)
+
+void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
+	MouseState &st = this->mouse_state;
+	std::lock_guard<std::mutex> lock(this->mouse_mtx);
+	const auto now = std::chrono::steady_clock::now();
+	double dt = (st.last_update == std::chrono::steady_clock::time_point{}) ? 0.0 : std::chrono::duration<double>(now - st.last_update).count();
+	st.last_update = now;
+	dt = std::min(dt, MOUSE_MAX_STEP_SECONDS);
+
+	const bool l3 = raw.active[SLOT_L3];
+	const bool r3 = raw.active[SLOT_R3];
+	const float stick_length = std::sqrt((raw.rx * raw.rx) + (raw.ry * raw.ry));
+	const bool stick_moving = stick_length > MOUSE_STICK_MOVING;
+
+	auto release_buttons = [&]() {
+		if((st.left_sent || st.right_sent) && this->mouse_backend && this->mouse_backend_open)
+			this->mouse_backend->set_buttons(false, false);
+		st.left_sent = st.right_sent = false;
+		st.left = MouseState::Click();
+		st.right = MouseState::Click();
+	};
+	// Where the cursor goes for a position in the bottom screen
+	auto area_is_current = [&]() {
+		return this->mouse_area.valid && (std::chrono::duration<double>(now - this->mouse_area.time).count() < MOUSE_AREA_STALE_SECONDS);
+	};
+	auto command_position = [&]() {
+		const MouseArea &a = this->mouse_area;
+		st.command_x = a.x + (int)std::lround(st.u * (a.width - 1));
+		st.command_y = a.y + (int)std::lround(st.v * (a.height - 1));
+		st.command_area[0] = a.x; st.command_area[1] = a.y; st.command_area[2] = a.width; st.command_area[3] = a.height;
+		st.command_valid = true;
+		st.mismatch_seconds = 0.0;
+		this->mouse_backend->move_absolute(st.command_x, st.command_y, a.desktop_width, a.desktop_height);
+	};
+
+	// ---- Hold R3: virtual mouse on/off. Hold L3: motion data on/off. ----
+	// The timer only runs while the right stick is not moved when the mouse is on (R3 is its click, moving it is a drag).
+	auto hold = [&](bool pressed, double &seconds, bool &need_release, bool counts) {
+		if(!pressed) {
+			seconds = 0.0;
+			need_release = false;
+			return false;
+		}
+		if(need_release)
+			return false;
+		if(counts)
+			seconds += dt;
+		else
+			seconds = 0.0;
+		if(seconds >= cfg.mouse_toggle_seconds) {
+			seconds = 0.0;
+			need_release = true; // Held until it is released: that doesn't switch again
+			return true;
+		}
+		return false;
+	};
+
+	if(!cfg.virtual_mouse) {
+		if(st.active) {
+			release_buttons();
+			st.active = false;
+			this->mouse_mode_active = false;
+			this->notify("Virtual mouse off (disabled in the settings)", 0);
+		}
+		st.r3_hold_seconds = 0.0;
+		st.r3_need_release = false;
+	}
+	else if(hold(r3, st.r3_hold_seconds, st.r3_need_release, (!st.active) || (!stick_moving))) {
+		if(st.active) {
+			release_buttons();
+			st.active = false;
+			this->mouse_mode_active = false;
+			this->notify("Virtual mouse off", 0);
+		}
+		else {
+			std::string error;
+			if(!this->mouse_backend)
+				this->mouse_backend.reset(create_system_mouse_backend());
+			if(!this->mouse_backend)
+				error = "this system has no virtual mouse support (Linux only)";
+			else if(!this->mouse_backend_open)
+				this->mouse_backend_open = this->mouse_backend->open(error);
+			if(this->mouse_backend_open) {
+				st.active = true;
+				this->mouse_mode_active = true;
+				st.u = st.v = 0.0;             // Starts at the top left corner of the bottom screen
+				st.remainder_x = st.remainder_y = 0.0;
+				st.command_valid = false;
+				st.feedback_ok = false;
+				st.mismatch_seconds = 0.0;
+				st.left = MouseState::Click();
+				st.right = MouseState::Click();
+				this->notify(std::string("Virtual mouse on: right stick = cursor, R3 = left click") + (cfg.virtual_mouse_right_click ? ", L3 = right click" : ""), 1);
+			}
+			else
+				this->notify("Virtual mouse unavailable: " + error, 2);
+		}
+	}
+
+	if(hold(l3, st.l3_hold_seconds, st.l3_need_release, (!st.active) || (!stick_moving))) {
+		// cfg already has the motion data off while it is turned off with L3, so that doesn't count as the setting
+		if((!cfg.motion_enabled) && (!this->motion_user_off.load()))
+			this->notify("Motion data is turned off in the settings (motion_enabled)", 2);
+		else if(this->motion_user_off.load()) {
+			this->motion_user_off = false;
+			this->notify("Motion data on", 1);
+		}
+		else {
+			this->motion_user_off = true;
+			this->notify("Motion data off", 0);
+		}
+	}
+
+	if(!st.active)
+		return;
+
+	// ---- Virtual mouse is on ----
+	// The right stick is the mouse, not the C stick of the 3DS
+	const float rx = raw.rx, ry = raw.ry;
+	raw.rx = 0.0f;
+	raw.ry = 0.0f;
+
+	const bool area_ok = area_is_current();
+	const MouseArea &area = this->mouse_area;
+	const float magnitude = std::min(stick_length, 1.0f);
+	// Movement: the further the stick is tilted, the faster (squared, so small tilts are precise). The speed is in
+	// widths of the bottom screen per second, so it doesn't depend on how big that screen is shown.
+	double move_x = 0.0, move_y = 0.0; // In widths of the screen
+	if(stick_length > 0.0f) {
+		const double widths_per_second = (double)(magnitude * magnitude) * cfg.virtual_mouse_speed;
+		move_x = (double)(rx / stick_length) * widths_per_second * dt;
+		move_y = (double)(-ry / stick_length) * widths_per_second * dt; // Stick up is positive, screen down is
+	}
+
+	if(area_ok) {
+		// The cursor can't leave the area: its position is kept in the area and the system cursor is put there
+		const bool area_changed = (!st.command_valid) || (st.command_area[0] != area.x) || (st.command_area[1] != area.y) ||
+			(st.command_area[2] != area.width) || (st.command_area[3] != area.height);
+		// Something else moved the cursor (a real mouse): follow it if it is in the area, else go back to the corner
+		if((!area_changed) && this->actual_pointer.valid && st.command_valid) {
+			const int dx = this->actual_pointer.x - st.command_x, dy = this->actual_pointer.y - st.command_y;
+			if((std::abs(dx) <= MOUSE_POSITION_TOLERANCE) && (std::abs(dy) <= MOUSE_POSITION_TOLERANCE)) {
+				st.feedback_ok = true;
+				st.mismatch_seconds = 0.0;
+			}
+			else if(st.feedback_ok) {
+				st.mismatch_seconds += dt;
+				if(st.mismatch_seconds >= MOUSE_MISMATCH_SECONDS) {
+					const int px = this->actual_pointer.x - area.x, py = this->actual_pointer.y - area.y;
+					if((px >= 0) && (py >= 0) && (px < area.width) && (py < area.height)) {
+						st.u = (area.width > 1) ? ((double)px / (area.width - 1)) : 0.0;
+						st.v = (area.height > 1) ? ((double)py / (area.height - 1)) : 0.0;
+					}
+					else
+						st.u = st.v = 0.0;
+					command_position();
+				}
+			}
+		}
+		// The width in pixels is what a width of the screen is worth, the same on both axes
+		const double old_u = st.u, old_v = st.v;
+		st.u = std::min(std::max(st.u + move_x, 0.0), 1.0);
+		st.v = std::min(std::max(st.v + move_y * ((double)area.width / (double)area.height), 0.0), 1.0);
+		if(area_changed || (st.u != old_u) || (st.v != old_v))
+			command_position();
+	}
+	else {
+		// No window showing the bottom screen (or it doesn't say where it is): relative moves, not kept in an area
+		st.command_valid = false;
+		st.feedback_ok = false;
+		st.remainder_x += move_x * MOUSE_FALLBACK_WIDTH;
+		st.remainder_y += move_y * MOUSE_FALLBACK_WIDTH;
+		const int dx = (int)st.remainder_x, dy = (int)st.remainder_y;
+		st.remainder_x -= dx;
+		st.remainder_y -= dy;
+		if((dx != 0) || (dy != 0))
+			this->mouse_backend->move_relative(dx, dy);
+	}
+
+	// ---- Clicks: R3 is the left one, L3 the right one ----
+	auto update_click = [&](MouseState::Click &c, bool pressed, bool blocked, bool &sent_state, bool &other_state, bool is_left) {
+		bool want_sent = sent_state;
+		if(blocked) {
+			// Just switched (the button is still held), or not available: nothing, and nothing stays pressed
+			if(c.state == MouseState::Click::DOWN || c.state == MouseState::Click::TAP)
+				want_sent = false;
+			c = MouseState::Click();
+		}
+		else {
+			switch(c.state) {
+				case MouseState::Click::IDLE:
+					if(pressed)
+						c.state = MouseState::Click::PENDING;
+					break;
+				case MouseState::Click::PENDING:
+					if(!pressed) {
+						want_sent = true; // A short press: the click happens now, and lasts a little
+						c.state = MouseState::Click::TAP;
+						c.tap_remaining = MOUSE_TAP_SECONDS;
+					}
+					else if(stick_moving) {
+						want_sent = true; // Dragging
+						c.state = MouseState::Click::DOWN;
+					}
+					break;
+				case MouseState::Click::DOWN:
+					if(!pressed) {
+						want_sent = false;
+						c.state = MouseState::Click::IDLE;
+					}
+					break;
+				case MouseState::Click::TAP:
+					c.tap_remaining -= dt;
+					if(c.tap_remaining <= 0.0) {
+						want_sent = false;
+						c.state = MouseState::Click::IDLE;
+					}
+					break;
+			}
+		}
+		(void)other_state; (void)is_left;
+		sent_state = want_sent;
+	};
+	bool left_sent = st.left_sent, right_sent = st.right_sent;
+	update_click(st.left, r3, st.r3_need_release, left_sent, right_sent, true);
+	update_click(st.right, l3, st.l3_need_release || (!cfg.virtual_mouse_right_click), right_sent, left_sent, false);
+	if((left_sent != st.left_sent) || (right_sent != st.right_sent)) {
+		this->mouse_backend->set_buttons(left_sent, right_sent);
+		st.left_sent = left_sent;
+		st.right_sent = right_sent;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Controller in use
+// ---------------------------------------------------------------------------
+
+// Whether the state of a controller changed in a way that means somebody is using it (a button pressed, or a
+// stick/trigger moved noticeably), as opposed to a stick that just drifts a bit
+static bool device_in_use(const JoystickSnapshot::Device &now, const JoystickSnapshot::Device *before) {
+	for(int i = 0; i < MAX_JOY_BUTTONS; i++)
+		if(now.buttons[i] && ((before == NULL) || (!before->buttons[i])))
+			return true;
+	if(before == NULL)
+		return false;
+	for(int i = 0; i < NUM_JOY_AXES; i++) {
+		const float delta = std::fabs(now.axes[i] - before->axes[i]);
+		if((delta >= 0.1f) && ((std::fabs(now.axes[i]) >= 0.3f) || (std::fabs(before->axes[i]) >= 0.3f)))
+			return true;
+	}
+	return false;
+}
+
+// The merge of every joystick: buttons OR'd, the axis moved the most wins
+static void rebuild_merged_joystick(JoystickSnapshot &snapshot) {
+	snapshot.any_connected = !snapshot.devices.empty();
+	snapshot.buttons.fill(false);
+	snapshot.axes.fill(0.0f);
+	for(const JoystickSnapshot::Device &device : snapshot.devices) {
+		for(int i = 0; i < MAX_JOY_BUTTONS; i++)
+			if(device.buttons[i])
+				snapshot.buttons[i] = true;
+		for(int i = 0; i < NUM_JOY_AXES; i++)
+			if(std::fabs(device.axes[i]) > std::fabs(snapshot.axes[i]))
+				snapshot.axes[i] = device.axes[i];
+	}
+}
+
+static bool joycon_selector_matches(const JoyconSelector &selector, const JoystickSnapshot::Device &device) {
+	if(selector.by_index)
+		return (int)device.index == selector.index;
+	return (device.vendor == selector.vendor) && (device.product == selector.product);
+}
+
+// A Joy-Con pair is one controller: when SDL reads it (as one controller or as its halves), the SFML joysticks of
+// the Joy-Cons are skipped; otherwise the two SFML joysticks become one: the left Joy-Con's stick is the left stick,
+// the right Joy-Con's stick the right one, and the buttons of both are added.
+static void apply_joycon_pair(JoystickSnapshot &snapshot, const MotionSnapshot &motion, const Config &cfg) {
+	if(cfg.joycon_pair.mode == JoyconPair::NONE)
+		return;
+	JoyconSelector left_selector = cfg.joycon_pair.left, right_selector = cfg.joycon_pair.right;
+	if(cfg.joycon_pair.mode == JoyconPair::AUTO) {
+		left_selector = JoyconSelector();
+		left_selector.vendor = 0x057E; left_selector.product = 0x2006;  // Joy-Con (L)
+		right_selector = JoyconSelector();
+		right_selector.vendor = 0x057E; right_selector.product = 0x2007; // Joy-Con (R)
+	}
+	int left = -1, right = -1;
+	for(size_t i = 0; i < snapshot.devices.size(); i++) {
+		if((left < 0) && joycon_selector_matches(left_selector, snapshot.devices[i]))
+			left = (int)i;
+		else if((right < 0) && joycon_selector_matches(right_selector, snapshot.devices[i]))
+			right = (int)i;
+	}
+	const bool sdl_present = cfg.sdl_buttons && motion.pad_valid;
+	if(sdl_present && (motion.pad_joycon != MotionSnapshot::JOYCON_NONE)) {
+		// What SDL reads is not read a second time through SFML
+		std::vector<JoystickSnapshot::Device> kept;
+		for(size_t i = 0; i < snapshot.devices.size(); i++) {
+			const bool is_left = ((int)i == left), is_right = ((int)i == right);
+			const bool covered = (motion.pad_joycon == MotionSnapshot::JOYCON_PAIR) ? (is_left || is_right) :
+				((motion.pad_joycon == MotionSnapshot::JOYCON_LEFT) ? is_left : is_right);
+			if(!covered)
+				kept.push_back(snapshot.devices[i]);
+		}
+		snapshot.devices = kept;
+		rebuild_merged_joystick(snapshot);
+		return;
+	}
+	if((left < 0) || (right < 0))
+		return;
+	JoystickSnapshot::Device pair = snapshot.devices[left];
+	const JoystickSnapshot::Device &r = snapshot.devices[right];
+	const JoystickSnapshot::Device l = snapshot.devices[left];
+	pair.buttons_present = l.buttons_present || r.buttons_present;
+	for(int i = 0; i < MAX_JOY_BUTTONS; i++)
+		pair.buttons[i] = l.buttons[i] || r.buttons[i];
+	for(int i = 0; i < NUM_JOY_AXES; i++)
+		pair.axes[i] = (std::fabs(l.axes[i]) >= std::fabs(r.axes[i])) ? l.axes[i] : r.axes[i];
+	const int lx = std::min(std::max(cfg.left_x_axis, 0), NUM_JOY_AXES - 1), ly = std::min(std::max(cfg.left_y_axis, 0), NUM_JOY_AXES - 1);
+	const int rx = std::min(std::max(cfg.right_x_axis, 0), NUM_JOY_AXES - 1), ry = std::min(std::max(cfg.right_y_axis, 0), NUM_JOY_AXES - 1);
+	// Each Joy-Con has a single stick, as the first two axes
+	pair.axes[lx] = l.axes[0];
+	pair.axes[ly] = l.axes[1];
+	pair.axes[rx] = r.axes[0];
+	pair.axes[ry] = r.axes[1];
+	std::vector<JoystickSnapshot::Device> merged;
+	for(size_t i = 0; i < snapshot.devices.size(); i++) {
+		if((int)i == left)
+			merged.push_back(pair);
+		else if((int)i != right)
+			merged.push_back(snapshot.devices[i]);
+	}
+	snapshot.devices = merged;
+	rebuild_merged_joystick(snapshot);
+}
+
+JoystickSnapshot Manager::select_joystick_snapshot(const JoystickSnapshot &input_snapshot, const MotionSnapshot &motion, const Config &cfg, bool &sdl_selected) {
+	JoystickSnapshot snapshot = input_snapshot;
+	apply_joycon_pair(snapshot, motion, cfg);
+	ActiveController &ac = this->active_controller;
+	const bool sdl_present = cfg.sdl_buttons && motion.pad_valid;
+	sdl_selected = sdl_present;
+	if(cfg.all_controllers)
+		return snapshot;
+	const auto now = std::chrono::steady_clock::now();
+
+	// The SDL controller
+	if(sdl_present) {
+		bool used = false;
+		if(ac.previous_sdl_valid) {
+			for(int i = 0; i < SLOT_COUNT; i++)
+				if(motion.pad_active[i] && (!ac.previous_sdl_buttons[i]))
+					used = true;
+			const float axes[4] = {motion.pad_lx, motion.pad_ly, motion.pad_rx, motion.pad_ry};
+			for(int i = 0; i < 4; i++) {
+				const float delta = std::fabs(axes[i] - ac.previous_sdl_axes[i]);
+				if((delta >= 0.1f) && ((std::fabs(axes[i]) >= 0.3f) || (std::fabs(ac.previous_sdl_axes[i]) >= 0.3f)))
+					used = true;
+			}
+		}
+		if(used) {
+			ac.sdl_activity = now;
+			ac.source = 0;
+		}
+		ac.previous_sdl_buttons = motion.pad_active;
+		ac.previous_sdl_axes[0] = motion.pad_lx; ac.previous_sdl_axes[1] = motion.pad_ly;
+		ac.previous_sdl_axes[2] = motion.pad_rx; ac.previous_sdl_axes[3] = motion.pad_ry;
+		ac.previous_sdl_valid = true;
+	}
+	else {
+		ac.previous_sdl_valid = false;
+		if(ac.source == 0)
+			ac.source = -1;
+	}
+
+	// The SFML joysticks
+	bool seen[16] = {};
+	for(const JoystickSnapshot::Device &device : snapshot.devices) {
+		if(device.index >= 16)
+			continue;
+		seen[device.index] = true;
+		const JoystickSnapshot::Device *before = ac.previous_valid[device.index] ? &ac.previous[device.index] : NULL;
+		// A controller that SDL also reports (a Joy-Con pair is one controller for SDL and two for SFML) must not take
+		// over just because it moved at the same time: the SDL one wins when it was used at about the same time.
+		if(device_in_use(device, before)) {
+			const bool sdl_recent = sdl_present && ((now - ac.sdl_activity) < std::chrono::milliseconds(300)) && (ac.sdl_activity != std::chrono::steady_clock::time_point{});
+			if(!sdl_recent) {
+				ac.sfml_activity[device.index] = now;
+				ac.source = 1 + (int)device.index;
+			}
+		}
+		ac.previous[device.index] = device;
+		ac.previous_valid[device.index] = true;
+	}
+	for(int i = 0; i < 16; i++) {
+		if((!seen[i]) && ac.previous_valid[i]) {
+			ac.previous_valid[i] = false;
+			if(ac.source == 1 + i)
+				ac.source = -1;
+		}
+	}
+
+	if(ac.source < 0)
+		return snapshot; // Nothing used yet: everything is idle, so merging is the same as picking one
+	if(ac.source == 0) {
+		sdl_selected = true;
+		return JoystickSnapshot(); // The SDL controller: the SFML joysticks are ignored
+	}
+	// One SFML joystick
+	sdl_selected = false;
+	JoystickSnapshot only;
+	for(const JoystickSnapshot::Device &device : snapshot.devices) {
+		if((int)device.index == (ac.source - 1)) {
+			only.any_connected = true;
+			only.buttons = device.buttons;
+			only.axes = device.axes;
+			only.devices.push_back(device);
+		}
+	}
+	return only;
+}
+
 int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const MotionSnapshot &motion, const Config &cfg) {
 	// Caller holds mtx. cfg is the config with the profile of the controller in use applied.
 	if(neutral) {
 		encode_frame(out, RawState(), TouchState(), 0, cfg);
 		return FRAME_SIZE;
 	}
-	RawState raw = resolve_joystick(this->joy, cfg);
-	if(cfg.sdl_buttons && motion.pad_valid)
+	bool sdl_selected = false;
+	const JoystickSnapshot used_joystick = this->select_joystick_snapshot(this->joy, motion, cfg, sdl_selected);
+	RawState raw = resolve_joystick(used_joystick, cfg);
+	if(cfg.sdl_buttons && motion.pad_valid && sdl_selected)
 		merge_sdl_pad(raw, motion, cfg);
+	this->update_special_buttons(raw, cfg); // Also takes the right stick away from the 3DS while the mouse mode is on
 	encode_frame(out, raw, this->touch, this->ui_interface_bits, cfg);
 	memcpy(this->last_frame, out, FRAME_SIZE);
 	// Old Luma3DS builds only understand the 20 bytes frame, so the motion part is only added when there is motion
@@ -1115,6 +1706,8 @@ void Manager::thread_main() {
 	std::unique_lock<std::mutex> lock(this->mtx);
 	const std::function<MotionSnapshot()> poll_motion = this->motion_poll;
 	const std::function<void()> close_motion = this->motion_close;
+	const std::function<void(bool, bool)> configure_motion = this->motion_configure;
+	int configured_gyro = -1, configured_accel = -1; // What the motion backend was last told to read
 	ControllerProfiles profiles;
 	profiles.set_path(this->profiles_path);
 	// What the effective config was computed from, so it is only recomputed when one of these changes
@@ -1131,8 +1724,24 @@ void Manager::thread_main() {
 		// Sensors are read here, on this thread, right before building the frame: no extra latency and no
 		// dependency on how fast the window is being polled.
 		MotionSnapshot motion;
-		if(poll_motion && cfg.enabled && (cfg.motion_enabled || cfg.sdl_buttons) && !cfg.ip.empty())
+		const bool motion_on = cfg.motion_enabled && (!this->motion_user_off.load()); // L3 held turns it off/on
+		if(poll_motion && cfg.enabled && (motion_on || cfg.sdl_buttons) && !cfg.ip.empty()) {
+			// Only read the sensors that are sent: a sensor nobody uses is not worth the Bluetooth traffic
+			const int want_gyro = (motion_on && cfg.send_gyro) ? 1 : 0;
+			const int want_accel = (motion_on && cfg.send_accel) ? 1 : 0;
+			if(configure_motion && ((want_gyro != configured_gyro) || (want_accel != configured_accel))) {
+				configure_motion(want_gyro != 0, want_accel != 0);
+				configured_gyro = want_gyro;
+				configured_accel = want_accel;
+			}
+			const auto poll_start = std::chrono::steady_clock::now();
 			motion = poll_motion();
+			const double poll_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - poll_start).count();
+			std::lock_guard<std::mutex> stats_lock(this->mtx);
+			this->motion_poll_total_us += poll_us;
+			this->motion_poll_max_us = std::max(this->motion_poll_max_us, poll_us);
+			this->motion_poll_count++;
+		}
 		set_sdl_owned_joystick(cfg.sdl_buttons && motion.pad_valid, motion.pad_vendor, motion.pad_product);
 
 		// Settings of the controller in use (by VID:PID) on top of the general ones
@@ -1181,6 +1790,8 @@ void Manager::thread_main() {
 			}
 			effective = profile_cfg;
 		}
+		if(this->motion_user_off.load())
+			effective.motion_enabled = false;
 
 		lock.lock();
 		if(!new_profile_status.empty())
@@ -1278,6 +1889,12 @@ void Manager::thread_main() {
 	}
 	this->status = Status::DISABLED;
 	lock.unlock();
+	{
+		// Don't leave a mouse button held
+		std::lock_guard<std::mutex> mouse_lock(this->mouse_mtx);
+		if(this->mouse_backend && this->mouse_backend_open && (this->mouse_state.left_sent || this->mouse_state.right_sent))
+			this->mouse_backend->set_buttons(false, false);
+	}
 	set_sdl_owned_joystick(false, 0, 0);
 	if(close_motion)
 		close_motion();

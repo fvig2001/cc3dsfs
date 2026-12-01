@@ -1988,6 +1988,58 @@ bool WindowScreen::ir_map_to_touch(sf::Vector2i window_pos, int &x, int &y) {
 	return true;
 }
 
+bool WindowScreen::ir_bottom_screen_area_on_desktop(int &x, int &y, int &width, int &height) {
+	if(!this->m_win.isOpen())
+		return false;
+	const sf::RectangleShape &rect = this->m_out_rect_bot.out_rect;
+	const sf::Vector2f size = rect.getSize();
+	if(!is_size_valid(size))
+		return false;
+	// The rectangle may be rotated or mirrored: take the box around its corners as they are on the window
+	const sf::Transform transform = rect.getTransform();
+	const sf::Vector2f corners[4] = {{0.0f, 0.0f}, {size.x, 0.0f}, {0.0f, size.y}, {size.x, size.y}};
+	int min_x = std::numeric_limits<int>::max(), min_y = std::numeric_limits<int>::max();
+	int max_x = std::numeric_limits<int>::min(), max_y = std::numeric_limits<int>::min();
+	for(const sf::Vector2f &corner : corners) {
+		const sf::Vector2i pixel = this->m_win.mapCoordsToPixel(transform.transformPoint(corner), this->m_view);
+		min_x = std::min(min_x, pixel.x);
+		min_y = std::min(min_y, pixel.y);
+		max_x = std::max(max_x, pixel.x);
+		max_y = std::max(max_y, pixel.y);
+	}
+	// What is outside of the window can't be pointed at
+	const sf::Vector2u win_size = this->m_win.getSize();
+	min_x = std::max(min_x, 0);
+	min_y = std::max(min_y, 0);
+	max_x = std::min(max_x, (int)win_size.x);
+	max_y = std::min(max_y, (int)win_size.y);
+	if((max_x - min_x < 2) || (max_y - min_y < 2))
+		return false;
+	const sf::Vector2i win_pos = this->m_win.getPosition();
+	x = win_pos.x + min_x;
+	y = win_pos.y + min_y;
+	width = max_x - min_x;
+	height = max_y - min_y;
+	return true;
+}
+
+void WindowScreen::ir_publish_mouse_state() {
+	if((this->shared_data == NULL) || (this->shared_data->ir_manager == NULL))
+		return;
+	// Only a window showing the bottom screen knows where it is
+	if((this->m_stype == ScreenType::TOP) || this->display_data->last_connected_ds || (!this->m_win.isOpen()))
+		return;
+	if(!this->shared_data->ir_manager->is_mouse_mode_active())
+		return;
+	int x, y, width, height;
+	if(!this->ir_bottom_screen_area_on_desktop(x, y, width, height))
+		return;
+	const sf::VideoMode desktop = sf::VideoMode::getDesktopMode();
+	this->shared_data->ir_manager->set_mouse_area(x, y, width, height, (int)desktop.size.x, (int)desktop.size.y);
+	const sf::Vector2i pointer = sf::Mouse::getPosition();
+	this->shared_data->ir_manager->set_mouse_actual_position(pointer.x, pointer.y);
+}
+
 void WindowScreen::ir_release() {
 	if((this->ir_mouse_down || this->ir_finger_redirected) && this->shared_data && this->shared_data->ir_manager)
 		this->shared_data->ir_manager->release_touch();

@@ -1228,6 +1228,32 @@ void WindowScreen::input_redirection_enabled_change() {
 	this->input_redirection_apply(config);
 }
 
+// Bigger steps when it is already fast
+static float next_virtual_mouse_speed(float speed, int direction) {
+	float step = (speed < 0.99f) ? 0.1f : ((speed < 2.99f) ? 0.25f : 0.5f);
+	if((direction < 0) && (speed < 1.01f))
+		step = 0.1f; // Going down from 1.0 has to end at 0.9, not at 0.75
+	float value = speed + (step * (float)direction);
+	value = std::round(value * 100.0f) / 100.0f;
+	return std::min(std::max(value, 0.1f), 10.0f);
+}
+
+void WindowScreen::input_redirection_mouse_speed_change(int direction) {
+	if(this->shared_data->ir_manager == NULL)
+		return;
+	ir::Config config = this->shared_data->ir_manager->get_config();
+	config.virtual_mouse_speed = next_virtual_mouse_speed(config.virtual_mouse_speed, direction);
+	this->input_redirection_apply(config);
+}
+
+void WindowScreen::input_redirection_mouse_right_click_change() {
+	if(this->shared_data->ir_manager == NULL)
+		return;
+	ir::Config config = this->shared_data->ir_manager->get_config();
+	config.virtual_mouse_right_click = !config.virtual_mouse_right_click;
+	this->input_redirection_apply(config);
+}
+
 void WindowScreen::input_redirection_ip_octet_change(int octet, int delta) {
 	if(this->shared_data->ir_manager == NULL)
 		return;
@@ -2231,6 +2257,15 @@ void WindowScreen::poll(bool do_everything) {
 						this->setup_input_redirection_ip_menu();
 						done = true;
 						break;
+					case IR_MENU_MOUSE_SPEED_DEC:
+						this->input_redirection_mouse_speed_change(-1);
+						break;
+					case IR_MENU_MOUSE_SPEED_INC:
+						this->input_redirection_mouse_speed_change(1);
+						break;
+					case IR_MENU_MOUSE_RIGHT_CLICK:
+						this->input_redirection_mouse_right_click_change();
+						break;
 					default:
 						break;
 				}
@@ -2895,6 +2930,7 @@ void WindowScreen::poll_window(bool do_everything) {
 			this->last_poll_time = curr_time;
 			if(this->shared_data->ir_manager != NULL) {
 				this->shared_data->ir_manager->update_joystick(ir::take_joystick_snapshot());
+				this->ir_publish_mouse_state();
 				// A menu may have been opened (keyboard/controller) while the pointer was held on the bottom screen
 				if((this->ir_mouse_down || this->ir_finger_redirected) && (!this->ir_active()))
 					this->ir_release();
@@ -3085,7 +3121,7 @@ void WindowScreen::prepare_menu_draws(int view_size_x, int view_size_y) {
 		case INPUT_REDIRECTION_MENU_TYPE:
 			{
 				ir::Config ir_config = (this->shared_data->ir_manager != NULL) ? this->shared_data->ir_manager->get_config() : ir::Config();
-				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip);
+				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip, ir_config.virtual_mouse_speed, ir_config.virtual_mouse_right_click);
 			}
 			break;
 		case INPUT_REDIRECTION_IP_MENU_TYPE:

@@ -20,19 +20,29 @@ JoystickSnapshot take_joystick_snapshot() {
 		if(ir::is_sdl_owned_joystick((uint16_t)id.vendorId, (uint16_t)id.productId))
 			continue;
 		snap.any_connected = true;
+		// Every joystick on its own too, so the one in use (or a Joy-Con pair) can be picked out of them
+		JoystickSnapshot::Device device;
+		device.index = i;
+		device.vendor = (uint16_t)id.vendorId;
+		device.product = (uint16_t)id.productId;
 		const unsigned int num_buttons = std::min<unsigned int>(sf::Joystick::getButtonCount(i), MAX_JOY_BUTTONS);
+		device.buttons_present = num_buttons > 0;
 		for(unsigned int b = 0; b < num_buttons; b++)
-			if(sf::Joystick::isButtonPressed(i, b))
+			if(sf::Joystick::isButtonPressed(i, b)) {
 				snap.buttons[b] = true;
+				device.buttons[b] = true;
+			}
 		for(unsigned int a = 0; a < NUM_JOY_AXES; a++) {
 			sf::Joystick::Axis axis = sf::Joystick::Axis((unsigned int)sf::Joystick::Axis::X + a);
 			if(!sf::Joystick::hasAxis(i, axis))
 				continue;
 			// SFML reports -100..100
 			float value = std::min(std::max(sf::Joystick::getAxisPosition(i, axis) / 100.0f, -1.0f), 1.0f);
+			device.axes[a] = value;
 			if(std::fabs(value) > std::fabs(snap.axes[a]))
 				snap.axes[a] = value;
 		}
+		snap.devices.push_back(device);
 	}
 	return snap;
 }

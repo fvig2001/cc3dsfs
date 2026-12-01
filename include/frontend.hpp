@@ -178,6 +178,10 @@ private:
 	bool ir_finger_redirected = false;
 	bool ir_active();
 	bool ir_map_to_touch(sf::Vector2i window_pos, int &x, int &y);
+	// Where the bottom screen is shown by this window, in desktop pixels (the same area the touch screen uses). False if it isn't shown.
+	bool ir_bottom_screen_area_on_desktop(int &x, int &y, int &width, int &height);
+	// While the virtual mouse is on: tells it where the bottom screen is and where the cursor is, so it stays in the screen
+	void ir_publish_mouse_state();
 	void ir_release();
 	bool ir_mouse_press(sf::Mouse::Button button, sf::Vector2i position);
 	bool ir_mouse_release(sf::Mouse::Button button);
@@ -446,6 +450,8 @@ private:
 	void setup_input_redirection_menu(bool reset_data = true);
 	void setup_input_redirection_ip_menu(bool reset_data = true);
 	void input_redirection_enabled_change();
+	void input_redirection_mouse_speed_change(int direction);
+	void input_redirection_mouse_right_click_change();
 	void input_redirection_ip_octet_change(int octet, int delta);
 	void input_redirection_apply(const ir::Config &config);
 	void setup_shortcuts_menu(bool reset_data = true);

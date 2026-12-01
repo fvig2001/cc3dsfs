@@ -7,22 +7,42 @@ struct InputRedirectionMenuOptionInfo {
 	const std::string false_name;
 	const bool is_selectable;
 	const InputRedirectionMenuOutAction out_action;
+	const bool is_inc;
+	const std::string dec_str;
+	const std::string inc_str;
+	const InputRedirectionMenuOutAction inc_out_action;
 };
 
 // Shows the action that will happen when selected, like the other on/off options do
 // (base_name is used while it is on, false_name while it is off).
 static const InputRedirectionMenuOptionInfo toggle_enabled_option = {
 .base_name = "Disable Input Redirection", .false_name = "Enable Input Redirection", .is_selectable = true,
-.out_action = IR_MENU_TOGGLE_ENABLED};
+.out_action = IR_MENU_TOGGLE_ENABLED,
+.is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
 
 // The current address is appended to this name when drawing it
 static const InputRedirectionMenuOptionInfo ip_address_option = {
 .base_name = "IP Address", .false_name = "", .is_selectable = true,
-.out_action = IR_MENU_IP_ADDRESS};
+.out_action = IR_MENU_IP_ADDRESS,
+.is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
+
+// Speed of the virtual mouse cursor (widths of the bottom screen per second at full tilt of the right stick)
+static const InputRedirectionMenuOptionInfo mouse_speed_option = {
+.base_name = "Virtual Mouse Speed", .false_name = "", .is_selectable = true,
+.out_action = IR_MENU_MOUSE_SPEED_DEC,
+.is_inc = true, .dec_str = "-", .inc_str = "+", .inc_out_action = IR_MENU_MOUSE_SPEED_INC};
+
+// Right click of the virtual mouse (L3)
+static const InputRedirectionMenuOptionInfo mouse_right_click_option = {
+.base_name = "Disable Virtual Mouse Right Click", .false_name = "Enable Virtual Mouse Right Click", .is_selectable = true,
+.out_action = IR_MENU_MOUSE_RIGHT_CLICK,
+.is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
 
 static const InputRedirectionMenuOptionInfo* pollable_options[] = {
 &toggle_enabled_option,
 &ip_address_option,
+&mouse_speed_option,
+&mouse_right_click_option,
 };
 
 InputRedirectionMenu::InputRedirectionMenu(TextRectanglePool* text_rectangle_pool) : OptionSelectionMenu(){
@@ -67,6 +87,8 @@ void InputRedirectionMenu::reset_output_option() {
 void InputRedirectionMenu::set_output_option(int index, int action) {
 	if(index == BACK_X_OUTPUT_OPTION)
 		this->selected_index = IR_MENU_BACK;
+	else if((action == INC_ACTION) && this->is_option_inc_dec(index))
+		this->selected_index = pollable_options[this->options_indexes[index]]->inc_out_action;
 	else
 		this->selected_index = pollable_options[this->options_indexes[index]]->out_action;
 }
@@ -79,13 +101,21 @@ size_t InputRedirectionMenu::get_num_options() {
 	return this->num_enabled_options;
 }
 
+bool InputRedirectionMenu::is_option_inc_dec(int index) {
+	return pollable_options[this->options_indexes[index]]->is_inc;
+}
+
 std::string InputRedirectionMenu::get_string_option(int index, int action) {
+	if((action == INC_ACTION) && this->is_option_inc_dec(index))
+		return pollable_options[this->options_indexes[index]]->inc_str;
+	if((action == DEC_ACTION) && this->is_option_inc_dec(index))
+		return pollable_options[this->options_indexes[index]]->dec_str;
 	if(action == FALSE_ACTION)
 		return pollable_options[this->options_indexes[index]]->false_name;
 	return pollable_options[this->options_indexes[index]]->base_name;
 }
 
-void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip) {
+void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click) {
 	int num_pages = this->get_num_pages();
 	if(this->future_data.page >= num_pages)
 		this->future_data.page = num_pages - 1;
@@ -102,6 +132,12 @@ void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, i
 				break;
 			case IR_MENU_IP_ADDRESS:
 				this->labels[index]->setText(this->setTextOptionString(real_index, ip.empty() ? "Not set" : ip));
+				break;
+			case IR_MENU_MOUSE_SPEED_DEC:
+				this->labels[index]->setText(this->setTextOptionFloat(real_index, mouse_speed, 2));
+				break;
+			case IR_MENU_MOUSE_RIGHT_CLICK:
+				this->labels[index]->setText(this->setTextOptionBool(real_index, mouse_right_click));
 				break;
 			default:
 				break;

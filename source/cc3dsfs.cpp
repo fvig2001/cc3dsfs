@@ -906,7 +906,7 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 		ir_manager.set_config(ir_config);
 	}
 	if(ir::motion_backend_available())
-		ir_manager.set_motion_source(ir::poll_motion_sdl, ir::close_motion_sdl);
+		ir_manager.set_motion_source(ir::poll_motion_sdl, ir::close_motion_sdl, ir::configure_motion_sdl);
 	ir_manager.start();
 	ctl::Server control_server;
 	bool did_first_connection = false;
@@ -1124,6 +1124,13 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 			UpdateOutText(out_text_data, ir_text, ir_text, (ir_status == ir::Status::RETRYING) ? TEXT_KIND_WARNING : TEXT_KIND_NORMAL);
 
 		{
+			// Messages of the virtual mouse and of the motion data switch: shown on every screen like the other IR messages
+			std::string ir_notification_text;
+			int ir_notification_kind;
+			while(ir_manager.consume_notification(ir_notification_text, ir_notification_kind))
+				UpdateOutText(out_text_data, ir_notification_text, ir_notification_text, (ir_notification_kind == 2) ? TEXT_KIND_ERROR : ((ir_notification_kind == 1) ? TEXT_KIND_SUCCESS : TEXT_KIND_NORMAL));
+		}
+		{
 			// What the motion backend (SDL2) is doing, printed whenever it changes (not only in debug mode)
 			static std::string ir_motion_status_prev;
 			const std::string ir_motion_status = ir::motion_backend_status();
@@ -1171,6 +1178,10 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 			const auto ir_debug_motion_now = std::chrono::steady_clock::now();
 			if(ir_debug_motion_now - ir_debug_motion_time >= std::chrono::milliseconds(500)) {
 				ir_debug_motion_time = ir_debug_motion_now;
+				// How long the sender waits for the controller (a slow one delays the buttons too)
+				double ir_poll_average_us, ir_poll_maximum_us;
+				if(ir_manager.consume_motion_poll_stats(ir_poll_average_us, ir_poll_maximum_us))
+					ActualConsoleOutText("IR debug: reading the controller takes " + std::to_string((int)ir_poll_average_us) + " us on average, " + std::to_string((int)ir_poll_maximum_us) + " us at most");
 				uint8_t ir_debug_motion[ir::MOTION_EXT_SIZE];
 				if(ir_manager.get_last_motion(ir_debug_motion)) {
 					auto s16 = [&](int i) { return (int)(int16_t)((uint16_t)ir_debug_motion[i] | ((uint16_t)ir_debug_motion[i + 1] << 8)); };
