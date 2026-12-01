@@ -2,6 +2,9 @@
 
 #define GL_SILENCE_DEPRECATION
 #include <SFML/OpenGL.hpp>
+#if defined(__linux__) && defined(XLIB_BASED)
+#include <X11/Xlib.h>
+#endif
 #include <cstring>
 #include <cmath>
 #include "font_ttf.h"
@@ -2015,7 +2018,21 @@ bool WindowScreen::ir_bottom_screen_area_on_desktop(int &x, int &y, int &width, 
 	max_y = std::min(max_y, (int)win_size.y);
 	if((max_x - min_x < 2) || (max_y - min_y < 2))
 		return false;
-	const sf::Vector2i win_pos = this->m_win.getPosition();
+	// SFML's window position is not consistently the client-area origin on X11:
+	// depending on the window manager, it can include the frame/title-bar offset.
+	// The virtual mouse uses desktop (root-window) coordinates, so obtain the
+	// actual client origin from X11 before adding the pixel position inside SFML.
+	sf::Vector2i win_pos = this->m_win.getPosition();
+#if defined(__linux__) && defined(XLIB_BASED)
+	static Display *x_display = XOpenDisplay(nullptr);
+	if(x_display != nullptr) {
+		int root_x = 0, root_y = 0;
+		::Window child = 0;
+		if(XTranslateCoordinates(x_display, static_cast<::Window>(this->m_win.getNativeHandle()),
+			DefaultRootWindow(x_display), 0, 0, &root_x, &root_y, &child))
+			win_pos = sf::Vector2i(root_x, root_y);
+	}
+#endif
 	x = win_pos.x + min_x;
 	y = win_pos.y + min_y;
 	width = max_x - min_x;
