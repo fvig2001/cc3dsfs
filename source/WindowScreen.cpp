@@ -2,6 +2,9 @@
 
 #define GL_SILENCE_DEPRECATION
 #include <SFML/OpenGL.hpp>
+#if defined(__linux__) && defined(XLIB_BASED)
+#include <X11/Xlib.h>
+#endif
 #include <cstring>
 #include <cmath>
 #include "font_ttf.h"
@@ -10,7 +13,9 @@
 #include "devicecapture.hpp"
 #include <conversions.hpp>
 #include "InputRedirection.hpp"
-
+#ifdef None
+#undef None
+#endif
 #define LEFT_ROUNDED_PADDING 5
 #define RIGHT_ROUNDED_PADDING 5
 #define TOP_ROUNDED_PADDING 5
@@ -1986,6 +1991,81 @@ bool WindowScreen::ir_map_to_touch(sf::Vector2i window_pos, int &x, int &y) {
 	x = std::min(std::max(x, 0), ir::TOUCH_SCREEN_WIDTH - 1);
 	y = std::min(std::max(y, 0), ir::TOUCH_SCREEN_HEIGHT - 1);
 	return true;
+}
+
+bool WindowScreen::ir_bottom_screen_area_on_desktop(int &x, int &y, int &width, int &height) {
+	if(!this->m_win.isOpen())
+		return false;
+	const sf::RectangleShape &rect = this->m_out_rect_bot.out_rect;
+	const sf::Vector2f size = rect.getSize();
+	if(!is_size_valid(size))
+		return false;
+	// The rectangle may be rotated or mirrored: take the box around its corners as they are on the window
+	const sf::Transform transform = rect.getTransform();
+	const sf::Vector2f corners[4] = {{0.0f, 0.0f}, {size.x, 0.0f}, {0.0f, size.y}, {size.x, size.y}};
+	int min_x = std::numeric_limits<int>::max(), min_y = std::numeric_limits<int>::max();
+	int max_x = std::numeric_limits<int>::min(), max_y = std::numeric_limits<int>::min();
+	for(const sf::Vector2f &corner : corners) {
+		const sf::Vector2i pixel = this->m_win.mapCoordsToPixel(transform.transformPoint(corner), this->m_view);
+		min_x = std::min(min_x, pixel.x);
+		min_y = std::min(min_y, pixel.y);
+		max_x = std::max(max_x, pixel.x);
+		max_y = std::max(max_y, pixel.y);
+	}
+	// What is outside of the window can't be pointed at
+	const sf::Vector2u win_size = this->m_win.getSize();
+	min_x = std::max(min_x, 0);
+	min_y = std::max(min_y, 0);
+	max_x = std::min(max_x, (int)win_size.x);
+	max_y = std::min(max_y, (int)win_size.y);
+	if((max_x - min_x < 2) || (max_y - min_y < 2))
+		return false;
+	// SFML's window position is not consistently the client-area origin on X11:
+	// depending on the window manager, it can include the frame/title-bar offset.
+	// The virtual mouse uses desktop (root-window) coordinates, so obtain the
+	// actual client origin from X11 before adding the pixel position inside SFML.
+	sf::Vector2i win_pos = this->m_win.getPosition();
+#if defined(__linux__) && defined(XLIB_BASED)
+	static Display *x_display = XOpenDisplay(nullptr);
+	if(x_display != nullptr) {
+		int root_x = 0, root_y = 0;
+		::Window child = 0;
+		if(XTranslateCoordinates(x_display, static_cast<::Window>(this->m_win.getNativeHandle()),
+			DefaultRootWindow(x_display), 0, 0, &root_x, &root_y, &child))
+			win_pos = sf::Vector2i(root_x, root_y);
+	}
+#endif
+	x = win_pos.x + min_x;
+	y = win_pos.y + min_y;
+	width = max_x - min_x;
+	height = max_y - min_y;
+	return true;
+}
+
+void WindowScreen::ir_publish_mouse_state() {
+	// Publishing the bound area queries X11 for the client origin and the current
+	// pointer position. These are synchronous server round-trips; doing both on
+	// every window poll can stall the capture/render loop. The area is effectively
+	// static between window/layout changes, so refresh it at 10 Hz instead.
+	const auto now = std::chrono::steady_clock::now();
+	if((this->last_ir_mouse_publish_time.time_since_epoch().count() != 0) &&
+		(std::chrono::duration_cast<std::chrono::milliseconds>(now - this->last_ir_mouse_publish_time).count() < 250))
+		return;
+	this->last_ir_mouse_publish_time = now;
+	if((this->shared_data == NULL) || (this->shared_data->ir_manager == NULL))
+		return;
+	// Only a window showing the bottom screen knows where it is
+	if((this->m_stype == ScreenType::TOP) || this->display_data->last_connected_ds || (!this->m_win.isOpen()))
+		return;
+	if(!this->shared_data->ir_manager->is_mouse_mode_active())
+		return;
+	int x, y, width, height;
+	if(!this->ir_bottom_screen_area_on_desktop(x, y, width, height))
+		return;
+	const sf::VideoMode desktop = sf::VideoMode::getDesktopMode();
+	this->shared_data->ir_manager->set_mouse_area(x, y, width, height, (int)desktop.size.x, (int)desktop.size.y);
+	const sf::Vector2i pointer = sf::Mouse::getPosition();
+	this->shared_data->ir_manager->set_mouse_actual_position(pointer.x, pointer.y);
 }
 
 void WindowScreen::ir_release() {

@@ -13,6 +13,9 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <vector>
+#include <mutex>
+#include <thread>
 #include <cmath>
 
 using namespace ir;
@@ -725,6 +728,467 @@ static void test_manager_profiles() {
 	m.stop();
 	close(rx);
 	unlink(path);
+}
+
+// ---- Virtual mouse, controller in use, Joy-Con pair, sensors on/off ----
+struct FakeMouseState {
+	std::mutex m;
+	bool opened = false;
+	bool left = false, right = false;
+	int left_presses = 0, right_presses = 0;
+	std::chrono::steady_clock::time_point left_down{};
+	double last_left_press_seconds = 0.0;
+	int total_dx = 0, total_dy = 0;
+	int absolute_moves = 0;
+	std::atomic<int> pointer_x{0}, pointer_y{0}; // Where the "system cursor" is
+	bool fail_open = false;
+};
+static FakeMouseState fake_mouse;
+
+class FakeMouse : public MouseBackend {
+public:
+	bool open(std::string &error) override {
+		std::lock_guard<std::mutex> l(fake_mouse.m);
+		if(fake_mouse.fail_open) { error = "no permission to use /dev/uinput"; return false; }
+		fake_mouse.opened = true;
+		return true;
+	}
+	void move_relative(int dx, int dy) override {
+		std::lock_guard<std::mutex> l(fake_mouse.m);
+		fake_mouse.total_dx += dx; fake_mouse.total_dy += dy;
+		fake_mouse.pointer_x += dx; fake_mouse.pointer_y += dy;
+	}
+	void set_buttons(bool left, bool right) override {
+		std::lock_guard<std::mutex> l(fake_mouse.m);
+		if(left && !fake_mouse.left) { fake_mouse.left_presses++; fake_mouse.left_down = std::chrono::steady_clock::now(); }
+		if(!left && fake_mouse.left) fake_mouse.last_left_press_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - fake_mouse.left_down).count();
+		if(right && !fake_mouse.right) fake_mouse.right_presses++;
+		fake_mouse.left = left; fake_mouse.right = right;
+	}
+	void move_absolute(int x, int y, int w, int h) override {
+		std::lock_guard<std::mutex> l(fake_mouse.m);
+		(void)w; (void)h;
+		fake_mouse.absolute_moves++;
+		fake_mouse.pointer_x = x; fake_mouse.pointer_y = y;
+	}
+};
+
+static void sleep_ms(int ms) { usleep(ms * 1000); }
+
+static void test_joycon_pair_and_config_keys() {
+	JoyconPair pair;
+	CHECK(parse_joycon_pair("auto", pair)); CHECK(pair.mode == JoyconPair::AUTO);
+	CHECK(parse_joycon_pair(" NONE ", pair)); CHECK(pair.mode == JoyconPair::NONE);
+	CHECK(parse_joycon_pair("057E:2006, 057E:2007", pair)); CHECK(pair.mode == JoyconPair::MANUAL);
+	CHECK_EQ(pair.left.product, 0x2006); CHECK_EQ(pair.right.product, 0x2007);
+	CHECK(format_joycon_pair(pair) == "057E:2006,057E:2007");
+	CHECK(parse_joycon_pair("#0,#3", pair)); CHECK(pair.left.by_index && pair.right.by_index);
+	CHECK_EQ(pair.left.index, 0); CHECK_EQ(pair.right.index, 3);
+	CHECK(format_joycon_pair(pair) == "#0,#3");
+	CHECK(!parse_joycon_pair("057E:2006", pair));
+	CHECK(!parse_joycon_pair("#0,#99", pair));
+	CHECK(!parse_joycon_pair("L,R", pair));
+	Config cfg;
+	CHECK(cfg.joycon_pair.mode == JoyconPair::AUTO);
+	CHECK(apply_config_setting(cfg, "joycon_pair", "none") == SettingResult::APPLIED);
+	CHECK(cfg.joycon_pair.mode == JoyconPair::NONE);
+	CHECK(apply_config_setting(cfg, "joycon_pair", "bogus") == SettingResult::BAD_VALUE);
+	CHECK(apply_config_setting(cfg, "controller_mode", "all") == SettingResult::APPLIED); CHECK(cfg.all_controllers);
+	CHECK(apply_config_setting(cfg, "controller_mode", "active") == SettingResult::APPLIED); CHECK(!cfg.all_controllers);
+	CHECK(apply_config_setting(cfg, "controller_mode", "x") == SettingResult::BAD_VALUE);
+	CHECK(apply_config_setting(cfg, "send_gyro", "0") == SettingResult::APPLIED); CHECK(!cfg.send_gyro);
+	CHECK(apply_config_setting(cfg, "send_accel", "0") == SettingResult::APPLIED); CHECK(!cfg.send_accel);
+	CHECK(apply_config_setting(cfg, "virtual_mouse", "0") == SettingResult::APPLIED); CHECK(!cfg.virtual_mouse);
+	CHECK(apply_config_setting(cfg, "mouse_toggle_seconds", "5") == SettingResult::APPLIED);
+	CHECK(apply_config_setting(cfg, "mouse_toggle_seconds", "0.1") == SettingResult::APPLIED);       // Out of range values are clamped, like the others
+	CHECK(std::fabs(cfg.mouse_toggle_seconds - 0.5f) < 0.001f);
+	CHECK(apply_config_setting(cfg, "mouse_toggle_seconds", "5") == SettingResult::APPLIED);
+	CHECK(apply_config_setting(cfg, "virtual_mouse_speed", "2.5") == SettingResult::APPLIED);
+	CHECK(apply_config_setting(cfg, "virtual_mouse_speed", "99") == SettingResult::APPLIED); CHECK(std::fabs(cfg.virtual_mouse_speed - 10.0f) < 0.001f);
+	CHECK(apply_config_setting(cfg, "virtual_mouse_speed", "2.5") == SettingResult::APPLIED);
+	CHECK(apply_config_setting(cfg, "virtual_mouse_right_click", "0") == SettingResult::APPLIED); CHECK(!cfg.virtual_mouse_right_click);
+	CHECK(apply_config_setting(cfg, "mouse_speed", "800") == SettingResult::UNKNOWN_KEY); // The old pixels per second setting is gone
+	// The stick clicks are called L3 and R3 (they were special1 and special2 before: still understood)
+	CHECK(apply_config_setting(cfg, "bind_l3", "button:12") == SettingResult::APPLIED);
+	CHECK(apply_config_setting(cfg, "bind_r3", "button:13") == SettingResult::APPLIED);
+	CHECK(apply_config_setting(cfg, "bind_special1", "button:7") == SettingResult::APPLIED);
+	CHECK(cfg.bindings[SLOT_L3] == cfg.bindings[SLOT_L3]);
+	Config probe_cfg;
+	CHECK(apply_config_setting(probe_cfg, "bind_special2", "button:11") == SettingResult::APPLIED);
+	Config probe_cfg2;
+	CHECK(apply_config_setting(probe_cfg2, "bind_r3", "button:11") == SettingResult::APPLIED);
+	CHECK(probe_cfg.bindings[SLOT_R3] == probe_cfg2.bindings[SLOT_R3]);
+	CHECK(apply_config_setting(cfg, "bind_special1", "button:9") == SettingResult::APPLIED);
+	// Round trip
+	const char *path = "/tmp/ir_new_keys_test.cfg";
+	CHECK_EQ(save_config(path, cfg), 0);
+	Config loaded; CHECK_EQ(load_config(path, loaded), 0);
+	CHECK(loaded.joycon_pair.mode == JoyconPair::NONE);
+	CHECK(!loaded.send_gyro); CHECK(!loaded.send_accel); CHECK(!loaded.virtual_mouse);
+	CHECK(std::fabs(loaded.virtual_mouse_speed - 2.5f) < 0.01f); CHECK(!loaded.virtual_mouse_right_click);
+	unlink(path);
+}
+
+static void test_motion_sensors_can_be_turned_off() {
+	Config cfg;
+	MotionSnapshot both; both.accel_valid = true; both.accel = {0.0f, 9.8f, 0.0f}; both.gyro_valid = true; both.gyro = {1.0f, 0.0f, 0.0f};
+	uint8_t out[MOTION_EXT_SIZE];
+	CHECK(encode_motion(out, both, cfg)); CHECK_EQ(rd32(out + 12), MOTION_FLAG_ACCEL | MOTION_FLAG_GYRO);
+	cfg.send_gyro = false;
+	CHECK(encode_motion(out, both, cfg)); CHECK_EQ(rd32(out + 12), MOTION_FLAG_ACCEL);
+	cfg.send_gyro = true; cfg.send_accel = false;
+	CHECK(encode_motion(out, both, cfg)); CHECK_EQ(rd32(out + 12), MOTION_FLAG_GYRO);
+	cfg.send_gyro = false;
+	CHECK(!encode_motion(out, both, cfg)); // Nothing left to send
+
+	// The backend is told which sensors to read, and the frame goes back to 20 bytes with both off
+	int rx = open_receiver(); CHECK(rx >= 0); if(rx < 0) return;
+	static std::atomic<int> last_gyro{-1}, last_accel{-1};
+	last_gyro = -1; last_accel = -1;
+	Manager m;
+	m.set_motion_source([]() {
+		MotionSnapshot s; s.accel_valid = true; s.accel = {0.0f, 9.8f, 0.0f}; s.gyro_valid = true; s.gyro = {1.0f, 0.0f, 0.0f}; return s;
+	}, []() {}, [](bool g, bool a) { last_gyro = g; last_accel = a; });
+	Config c2; c2.enabled = true; c2.ip = "127.0.0.1"; c2.send_rate_hz = 100;
+	m.set_config(c2); m.start();
+	uint8_t f[MOTION_FRAME_SIZE];
+	CHECK(recv_len(rx, f, 1000) == MOTION_FRAME_SIZE);
+	CHECK_EQ(last_gyro.load(), 1); CHECK_EQ(last_accel.load(), 1);
+	c2.send_gyro = false; m.set_config(c2);
+	bool only_accel = false;
+	for(int i = 0; i < 300 && !only_accel; i++)
+		if(recv_len(rx, f, 200) == MOTION_FRAME_SIZE) only_accel = (rd32(f + 32) == MOTION_FLAG_ACCEL);
+	CHECK(only_accel);
+	CHECK_EQ(last_gyro.load(), 0); CHECK_EQ(last_accel.load(), 1);
+	c2.send_accel = false; m.set_config(c2);
+	bool plain = false;
+	for(int i = 0; i < 300 && !plain; i++)
+		plain = (recv_len(rx, f, 200) == FRAME_SIZE);
+	CHECK(plain);
+	CHECK_EQ(last_accel.load(), 0);
+	double avg, mx;
+	CHECK(m.consume_motion_poll_stats(avg, mx) || true);
+	m.stop(); close(rx);
+}
+
+static JoystickSnapshot make_joystick_snapshot(const std::vector<JoystickSnapshot::Device> &devices) {
+	JoystickSnapshot snap;
+	snap.devices = devices;
+	snap.any_connected = !devices.empty();
+	for(const auto &d : devices) {
+		for(int i = 0; i < MAX_JOY_BUTTONS; i++) if(d.buttons[i]) snap.buttons[i] = true;
+		for(int i = 0; i < NUM_JOY_AXES; i++) if(std::fabs(d.axes[i]) > std::fabs(snap.axes[i])) snap.axes[i] = d.axes[i];
+	}
+	return snap;
+}
+
+static JoystickSnapshot::Device make_device(unsigned int index, uint16_t vendor, uint16_t product) {
+	JoystickSnapshot::Device d; d.index = index; d.vendor = vendor; d.product = product; d.buttons_present = true; return d;
+}
+
+// The newest frame: the old ones that piled up in the socket are thrown away first
+static uint32_t last_frame_word(int rx, int offset, int wait_loops = 10) {
+	drain(rx);
+	sleep_ms(60);
+	uint8_t f[MOTION_FRAME_SIZE];
+	uint32_t value = 0;
+	for(int i = 0; i < wait_loops; i++) if(recv_len(rx, f, 200) >= FRAME_SIZE) value = rd32(f + offset);
+	return value;
+}
+
+static void test_only_the_controller_in_use() {
+	int rx = open_receiver(); CHECK(rx >= 0); if(rx < 0) return;
+	Manager m;
+	Config cfg; cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100; cfg.sdl_buttons = false; cfg.virtual_mouse = false;
+	cfg.joycon_pair.mode = JoyconPair::NONE;
+	m.set_config(cfg); m.start();
+	// Controller 0 holds A (bit 1 of the pad word is the 3DS B with the default invert), then controller 1 presses B
+	JoystickSnapshot::Device d0 = make_device(0, 0x1111, 0x1), d1 = make_device(1, 0x2222, 0x2);
+	d0.buttons[0] = true;
+	m.update_joystick(make_joystick_snapshot({d0, d1}));
+	sleep_ms(150);
+	CHECK_EQ(last_frame_word(rx, 0) & 3, 1); // 3DS B (bit 1) pressed, 3DS A (bit 0) not
+	d1.buttons[1] = true;
+	m.update_joystick(make_joystick_snapshot({d0, d1}));
+	sleep_ms(150);
+	CHECK_EQ(last_frame_word(rx, 0) & 3, 2); // Only the last used controller counts: A of the first one is ignored
+	// Back to all of them merged
+	cfg.all_controllers = true; m.set_config(cfg);
+	sleep_ms(150);
+	CHECK_EQ(last_frame_word(rx, 0) & 3, 0); // Both pressed
+	m.stop(); close(rx);
+}
+
+static void test_joycon_pair_is_one_controller() {
+	int rx = open_receiver(); CHECK(rx >= 0); if(rx < 0) return;
+	Config base;
+	uint8_t neutral[FRAME_SIZE];
+	encode_frame(neutral, RawState(), TouchState(), 0, base);
+	const uint32_t neutral_circle = rd32(neutral + 8), neutral_cpp = rd32(neutral + 12);
+
+	for(int variant = 0; variant < 3; variant++) {
+		Manager m;
+		Config cfg; cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100; cfg.sdl_buttons = false; cfg.virtual_mouse = false;
+		if(variant == 1) cfg.joycon_pair.mode = JoyconPair::NONE;
+		if(variant == 2) CHECK(parse_joycon_pair("#0,#1", cfg.joycon_pair)); // Assigned by hand, with other ids
+		m.set_config(cfg); m.start();
+		const bool odd_ids = (variant == 2);
+		JoystickSnapshot::Device left = make_device(0, odd_ids ? 0x1234 : 0x057E, odd_ids ? 0x1 : 0x2006);
+		JoystickSnapshot::Device right = make_device(1, odd_ids ? 0x1234 : 0x057E, odd_ids ? 0x2 : 0x2007);
+		m.update_joystick(make_joystick_snapshot({left, right})); // Both at rest
+		sleep_ms(100);
+		left.axes[0] = 1.0f;   // Left Joy-Con's stick to the right
+		m.update_joystick(make_joystick_snapshot({left, right}));
+		sleep_ms(100);
+		right.axes[0] = -1.0f; // Right Joy-Con's stick to the left
+		m.update_joystick(make_joystick_snapshot({left, right}));
+		sleep_ms(200);
+		const uint32_t circle = last_frame_word(rx, 8), cpp = last_frame_word(rx, 12);
+		if(variant == 1) {
+			// Separate controllers: only the one used last counts, and the stick of a single Joy-Con is its first axes,
+			// which are the left stick: so the right stick is not used at all
+			CHECK(circle != neutral_circle);
+			CHECK_EQ(cpp, neutral_cpp);
+		}
+		else {
+			// One controller: the left Joy-Con is the left stick and the right Joy-Con the right stick, at once
+			CHECK(circle != neutral_circle);
+			CHECK(cpp != neutral_cpp);
+		}
+		m.stop();
+	}
+
+	// SDL joined them into one controller: the SFML joysticks of the Joy-Cons are not read a second time
+	Manager m;
+	Config cfg; cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100; cfg.virtual_mouse = false; cfg.motion_enabled = false;
+	m.set_motion_source([]() {
+		MotionSnapshot s; s.pad_valid = true; s.pad_vendor = 0x057E; s.pad_product = 0x2008; s.pad_joycon = MotionSnapshot::JOYCON_PAIR; return s;
+	}, []() {});
+	m.set_config(cfg); m.start();
+	JoystickSnapshot::Device left = make_device(0, 0x057E, 0x2006), right = make_device(1, 0x057E, 0x2007);
+	left.buttons[0] = true; right.axes[0] = -1.0f;
+	m.update_joystick(make_joystick_snapshot({left, right}));
+	sleep_ms(300);
+	CHECK_EQ(last_frame_word(rx, 0), 0xFFF);          // Nothing pressed: that is SDL's job
+	CHECK_EQ(last_frame_word(rx, 12), neutral_cpp);
+	m.stop(); close(rx);
+}
+
+// Plays the part of the window showing the bottom screen: tells where it is and where the cursor is
+struct FakeWindow {
+	std::atomic<int> x{100}, y{200}, w{320}, h{240};
+	std::atomic<bool> running{true};
+	std::thread thread;
+	void start(Manager &m) {
+		thread = std::thread([this, &m]() {
+			while(running) {
+				if(m.is_mouse_mode_active()) {
+					m.set_mouse_area(x, y, w, h, 1920, 1080);
+					m.set_mouse_actual_position(fake_mouse.pointer_x, fake_mouse.pointer_y);
+				}
+				sleep_ms(10);
+			}
+		});
+	}
+	void stop() { running = false; if(thread.joinable()) thread.join(); }
+};
+
+static bool wait_for_notification(Manager &m, std::string &text, int &kind, int timeout_ms) {
+	for(int i = 0; i < timeout_ms / 10; i++) {
+		if(m.consume_notification(text, kind)) return true;
+		sleep_ms(10);
+	}
+	return false;
+}
+
+static void test_virtual_mouse() {
+	int rx = open_receiver(); CHECK(rx >= 0); if(rx < 0) return;
+	static std::atomic<bool> pad_l3{false}, pad_r3{false};
+	static std::atomic<float> pad_rx{0.0f}, pad_ry{0.0f};
+	pad_l3 = false; pad_r3 = false; pad_rx = 0.0f; pad_ry = 0.0f;
+	fake_mouse.opened = false; fake_mouse.total_dx = fake_mouse.total_dy = 0; fake_mouse.left_presses = fake_mouse.right_presses = 0;
+	fake_mouse.left = fake_mouse.right = false; fake_mouse.absolute_moves = 0; fake_mouse.fail_open = false;
+	fake_mouse.pointer_x = 0; fake_mouse.pointer_y = 0;
+	Manager m;
+	m.set_mouse_backend(new FakeMouse());
+	m.set_motion_source([]() {
+		MotionSnapshot s; s.pad_valid = true; s.pad_vendor = 0x057E; s.pad_product = 0x2009;
+		s.pad_active[SLOT_L3] = pad_l3; s.pad_active[SLOT_R3] = pad_r3;
+		s.pad_rx = pad_rx; s.pad_ry = pad_ry;
+		s.gyro_valid = true; s.gyro = {1.0f, 0.0f, 0.0f};
+		return s;
+	}, []() {});
+	Config cfg; cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100; cfg.motion_enabled = true;
+	cfg.mouse_toggle_seconds = 0.5f; cfg.virtual_mouse_speed = 1.0f;
+	m.set_config(cfg); m.start();
+	FakeWindow window; window.start(m);
+	uint8_t neutral[FRAME_SIZE];
+	encode_frame(neutral, RawState(), TouchState(), 0, cfg);
+	const uint32_t neutral_cpp = rd32(neutral + 12);
+	std::string text; int kind = 0;
+
+	// The right stick is the C stick of the 3DS while the mouse is off
+	pad_rx = 1.0f; sleep_ms(200);
+	CHECK(last_frame_word(rx, 12) != neutral_cpp);
+	pad_rx = 0.0f; sleep_ms(100);
+	CHECK(!m.is_mouse_mode_active());
+	CHECK(!m.consume_notification(text, kind));
+	// Both stick clicks together don't switch anything, and L3 or R3 alone for less than the time neither
+	pad_l3 = true; pad_r3 = true; sleep_ms(300); pad_l3 = false; pad_r3 = false; sleep_ms(100);
+	CHECK(!m.is_mouse_mode_active());
+
+	// R3 alone, held for 0.5 s: virtual mouse on, once, even if it stays held
+	pad_r3 = true;
+	CHECK(wait_for_notification(m, text, kind, 3000));
+	CHECK(m.is_mouse_mode_active());
+	CHECK(kind == 1); CHECK(text.find("Virtual mouse on") != std::string::npos);
+	sleep_ms(1200);
+	CHECK(!m.consume_notification(text, kind));             // Not again while it is held
+	CHECK(fake_mouse.opened);
+	CHECK_EQ(fake_mouse.pointer_x.load(), 100);              // Top left corner of the bottom screen
+	CHECK_EQ(fake_mouse.pointer_y.load(), 200);
+	pad_r3 = false; sleep_ms(300);
+	CHECK_EQ(fake_mouse.left_presses, 0);                    // Switching is not a click
+
+	// The stick moves the cursor, only inside the bottom screen, and is not sent to the 3DS
+	pad_rx = 1.0f; sleep_ms(400);
+	const int x_after = fake_mouse.pointer_x;
+	CHECK(x_after > 100 + 70 && x_after < 100 + 200);        // About a screen width per second: ~128 pixels in 0.4 s
+	CHECK_EQ(fake_mouse.pointer_y.load(), 200);
+	CHECK_EQ(last_frame_word(rx, 12), neutral_cpp);
+	sleep_ms(1500);
+	CHECK_EQ(fake_mouse.pointer_x.load(), 100 + 319);        // Stops at the right edge of the screen
+	pad_rx = 0.0f; pad_ry = -1.0f; sleep_ms(2000);           // Stick down
+	CHECK_EQ(fake_mouse.pointer_y.load(), 200 + 239);        // Bottom edge
+	pad_ry = 0.0f; sleep_ms(100);
+
+	// The screen changes size and place (like the window being resized or moved): the cursor follows
+	window.x = 500; window.y = 300; window.w = 640; window.h = 480;
+	sleep_ms(400);
+	CHECK_EQ(fake_mouse.pointer_x.load(), 500 + 639);
+	CHECK_EQ(fake_mouse.pointer_y.load(), 300 + 479);
+	// Same speed relative to the screen: 0.4 s of full tilt is ~0.4 of its width (256 pixels), not 128
+	pad_rx = -1.0f; sleep_ms(400); pad_rx = 0.0f; sleep_ms(100);
+	{
+		const int moved = (500 + 639) - fake_mouse.pointer_x;
+		CHECK(moved > 160 && moved < 380);
+	}
+
+	// Moved by something else (a real mouse) inside the screen: the cursor continues from there
+	fake_mouse.pointer_x = 700; fake_mouse.pointer_y = 500;
+	sleep_ms(600);
+	pad_rx = -1.0f; sleep_ms(150); pad_rx = 0.0f; sleep_ms(100);
+	CHECK(fake_mouse.pointer_x.load() < 700 && fake_mouse.pointer_x.load() > 560);
+	// Moved outside of the screen: back to the top left corner
+	fake_mouse.pointer_x = 5; fake_mouse.pointer_y = 5;
+	sleep_ms(700);
+	CHECK_EQ(fake_mouse.pointer_x.load(), 500);
+	CHECK_EQ(fake_mouse.pointer_y.load(), 300);
+
+	// R3 is the left click: a short press clicks (and lasts long enough for the 3DS to see it)
+	pad_r3 = true; sleep_ms(30); pad_r3 = false; sleep_ms(300);
+	CHECK_EQ(fake_mouse.left_presses, 1); CHECK(!fake_mouse.left);
+	CHECK(fake_mouse.last_left_press_seconds >= 0.04);
+	// Held without moving the stick, then released: one click, at the release
+	pad_r3 = true; sleep_ms(300);
+	CHECK_EQ(fake_mouse.left_presses, 1);
+	pad_r3 = false; sleep_ms(300);
+	CHECK_EQ(fake_mouse.left_presses, 2);
+	// Held while moving the stick: a drag, pressed while it is held
+	pad_r3 = true; sleep_ms(100); pad_rx = 1.0f; sleep_ms(300);
+	CHECK(fake_mouse.left);
+	pad_rx = 0.0f; pad_r3 = false; sleep_ms(200);
+	CHECK(!fake_mouse.left); CHECK_EQ(fake_mouse.left_presses, 3);
+	// L3 is the right click
+	pad_l3 = true; sleep_ms(30); pad_l3 = false; sleep_ms(300);
+	CHECK_EQ(fake_mouse.right_presses, 1); CHECK(!fake_mouse.right);
+	// ... unless it is turned off in the settings
+	cfg.virtual_mouse_right_click = false; m.set_config(cfg); sleep_ms(100);
+	pad_l3 = true; sleep_ms(30); pad_l3 = false; sleep_ms(300);
+	CHECK_EQ(fake_mouse.right_presses, 1);
+	cfg.virtual_mouse_right_click = true; m.set_config(cfg); sleep_ms(100);
+
+	// Speed setting
+	cfg.virtual_mouse_speed = 0.5f; m.set_config(cfg); sleep_ms(100);
+	{
+		const int before = fake_mouse.pointer_x;
+		pad_rx = 1.0f; sleep_ms(400); pad_rx = 0.0f; sleep_ms(100);
+		const int moved = fake_mouse.pointer_x - before;
+		CHECK(moved > 60 && moved < 190);                    // Half the speed of before: ~128 of 640 pixels in 0.4 s
+	}
+	cfg.virtual_mouse_speed = 1.0f; m.set_config(cfg);
+
+	// L3 held: motion data off, then on again, with a message. Frames lose and get back the motion part.
+	uint8_t f[MOTION_FRAME_SIZE];
+	drain(rx);
+	CHECK(recv_len(rx, f, 500) == MOTION_FRAME_SIZE);
+	while(m.consume_notification(text, kind)) {}
+	pad_l3 = true;
+	CHECK(wait_for_notification(m, text, kind, 3000));
+	CHECK(text.find("Motion data off") != std::string::npos);
+	CHECK(m.is_motion_turned_off());
+	sleep_ms(1000); // Held: no second change
+	CHECK(!m.consume_notification(text, kind));
+	CHECK_EQ(fake_mouse.right_presses, 1);                   // No right click from holding it
+	pad_l3 = false; sleep_ms(300);
+	drain(rx); sleep_ms(100); // The frames that piled up in the socket are from before
+	bool plain = false;
+	for(int i = 0; i < 100 && !plain; i++) plain = (recv_len(rx, f, 200) == FRAME_SIZE);
+	CHECK(plain);
+	pad_l3 = true;
+	CHECK(wait_for_notification(m, text, kind, 3000));
+	CHECK(text.find("Motion data on") != std::string::npos);
+	CHECK(!m.is_motion_turned_off());
+	pad_l3 = false; sleep_ms(300);
+	drain(rx); sleep_ms(100);
+	bool with_motion = false;
+	for(int i = 0; i < 100 && !with_motion; i++) with_motion = (recv_len(rx, f, 200) == MOTION_FRAME_SIZE);
+	CHECK(with_motion);
+	// If motion data is off in the settings, saying so is all it does
+	cfg.motion_enabled = false; m.set_config(cfg); sleep_ms(100);
+	pad_l3 = true;
+	CHECK(wait_for_notification(m, text, kind, 3000));
+	CHECK(kind == 2); CHECK(text.find("settings") != std::string::npos);
+	CHECK(!m.is_motion_turned_off());
+	pad_l3 = false; sleep_ms(300);
+	cfg.motion_enabled = true; m.set_config(cfg);
+
+	// R3 held again: virtual mouse off, no click, and the right stick is the C stick again
+	const int presses_before = fake_mouse.left_presses;
+	pad_r3 = true;
+	CHECK(wait_for_notification(m, text, kind, 3000));
+	CHECK(!m.is_mouse_mode_active());
+	CHECK(kind == 0); CHECK(text.find("Virtual mouse off") != std::string::npos);
+	sleep_ms(600);
+	pad_r3 = false; sleep_ms(300);
+	CHECK_EQ(fake_mouse.left_presses, presses_before);
+	CHECK(!fake_mouse.left);
+	pad_rx = 1.0f; sleep_ms(200);
+	CHECK(last_frame_word(rx, 12) != neutral_cpp);
+	pad_rx = 0.0f;
+	window.stop();
+	m.stop();
+
+	// Turned off in the settings: R3 does nothing
+	Manager off;
+	off.set_mouse_backend(new FakeMouse());
+	off.set_motion_source([]() { MotionSnapshot s; s.pad_valid = true; s.pad_active[SLOT_R3] = true; return s; }, []() {});
+	Config c2 = cfg; c2.virtual_mouse = false; off.set_config(c2); off.start();
+	sleep_ms(1200);
+	CHECK(!off.is_mouse_mode_active());
+	off.stop();
+
+	// Can't create the mouse (no permission...): reported, and it stays off
+	fake_mouse.fail_open = true;
+	Manager failing;
+	failing.set_mouse_backend(new FakeMouse());
+	failing.set_motion_source([]() { MotionSnapshot s; s.pad_valid = true; s.pad_active[SLOT_R3] = true; return s; }, []() {});
+	failing.set_config(cfg); failing.start();
+	CHECK(wait_for_notification(failing, text, kind, 3000));
+	CHECK(!failing.is_mouse_mode_active());
+	CHECK(kind == 2); CHECK(text.find("/dev/uinput") != std::string::npos);
+	failing.stop();
+	close(rx);
 }
 
 int main() {

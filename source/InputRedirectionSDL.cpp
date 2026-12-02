@@ -53,6 +53,9 @@ struct SdlMotionState {
 	std::chrono::steady_clock::time_point next_restart{};
 	std::chrono::steady_clock::time_point last_restart{};
 	int restart_count = 0;
+	// Which sensors are wanted (see configure_motion_sdl()): the other ones are left off, which saves Bluetooth traffic
+	bool want_gyro = true;
+	bool want_accel = true;
 };
 
 #ifdef CC3DSFS_SDL_RETRY_TIME_DIVISOR
@@ -65,23 +68,6 @@ struct SdlMotionState {
 bool can_never_have_sensors(SDL_GameController *controller) {
 	const SDL_GameControllerType type = SDL_GameControllerGetType(controller);
 	return (type == SDL_CONTROLLER_TYPE_XBOX360) || (type == SDL_CONTROLLER_TYPE_XBOXONE);
-}
-
-// Restarting SDL tears down HIDAPI's Switch driver. On some platforms that also tears down SDL's
-// combined Joy-Con device and the OS can enumerate the two halves separately when it comes back.
-// Keep the retry workaround for other controllers, but never perform that destructive restart while
-// any Joy-Con (left, right, or combined pair) is connected.
-bool is_joycon_controller(SDL_GameController *controller) {
-	const SDL_GameControllerType type = SDL_GameControllerGetType(controller);
-#if SDL_VERSION_ATLEAST(2, 24, 0)
-	if((type == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT) ||
-	   (type == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT) ||
-	   (type == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR))
-		return true;
-#endif
-	const char *name = SDL_GameControllerName(controller);
-	return (name != nullptr) && ((std::string(name).find("Joy-Con") != std::string::npos) ||
-	                            (std::string(name).find("Joy Con") != std::string::npos));
 }
 
 // Wait before restarting SDL to look for sensors again, for the first attempts and then every 5 minutes
@@ -207,12 +193,13 @@ void scan_for_controller() {
 		}
 		const bool gyro = SDL_GameControllerHasSensor(candidate, SDL_SENSOR_GYRO) == SDL_TRUE;
 		const bool accel = SDL_GameControllerHasSensor(candidate, SDL_SENSOR_ACCEL) == SDL_TRUE;
-		if(!gyro && !accel)
+		// Without any sensor wanted a controller is only used for its buttons, so it doesn't need to have any
+		if((state.want_gyro || state.want_accel) && !gyro && !accel)
 			continue;
 		if(gyro)
-			SDL_GameControllerSetSensorEnabled(candidate, SDL_SENSOR_GYRO, SDL_TRUE);
+			SDL_GameControllerSetSensorEnabled(candidate, SDL_SENSOR_GYRO, state.want_gyro ? SDL_TRUE : SDL_FALSE);
 		if(accel)
-			SDL_GameControllerSetSensorEnabled(candidate, SDL_SENSOR_ACCEL, SDL_TRUE);
+			SDL_GameControllerSetSensorEnabled(candidate, SDL_SENSOR_ACCEL, state.want_accel ? SDL_TRUE : SDL_FALSE);
 		// This one is used from now on: it is not a candidate anymore and the others are not needed
 		state.candidates.erase(instance_id);
 		close_candidates();
@@ -293,19 +280,8 @@ MotionSnapshot poll_motion_sdl() {
 		scan_for_controller();
 		if(state.controller == nullptr) {
 			bool worth_retrying = false;
-			bool joycon_connected = false;
-			for(const auto &entry : state.candidates) {
+			for(const auto &entry : state.candidates)
 				worth_retrying = worth_retrying || (!can_never_have_sensors(entry.second));
-				joycon_connected = joycon_connected || is_joycon_controller(entry.second);
-			}
-			if(joycon_connected) {
-				// Keep polling the already-open candidate; scan_for_controller() checks its sensor
-				// capabilities again every second. Do not quit/reinitialize SDL just to retry sensors,
-				// because that can destroy the combined Joy-Con pairing.
-				state.next_restart = std::chrono::steady_clock::time_point{};
-				set_status(describe_joysticks() + "; automatic SDL restart suppressed while a Joy-Con is connected to preserve pairing");
-				return out;
-			}
 			if(!worth_retrying) {
 				// Nothing connected, or only controllers that never have sensors: nothing to retry. A controller
 				// showing up is picked up by the scan.
@@ -331,6 +307,14 @@ MotionSnapshot poll_motion_sdl() {
 	{
 		const char *pad_name = SDL_GameControllerName(state.controller);
 		snprintf(out.pad_name, sizeof(out.pad_name), "%s", (pad_name != nullptr) ? pad_name : "");
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+		switch(SDL_GameControllerGetType(state.controller)) {
+			case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: out.pad_joycon = MotionSnapshot::JOYCON_PAIR; break;
+			case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT: out.pad_joycon = MotionSnapshot::JOYCON_LEFT; break;
+			case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: out.pad_joycon = MotionSnapshot::JOYCON_RIGHT; break;
+			default: break;
+		}
+#endif
 	}
 	{
 		// SDL's standard layout, by position like the default bindings (SLOT_A is the bottom button, as on an Xbox
@@ -346,6 +330,7 @@ MotionSnapshot poll_motion_sdl() {
 			{SLOT_L, SDL_CONTROLLER_BUTTON_LEFTSHOULDER}, {SLOT_R, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER},
 			{SLOT_SELECT, SDL_CONTROLLER_BUTTON_BACK}, {SLOT_START, SDL_CONTROLLER_BUTTON_START},
 			{SLOT_HOME, SDL_CONTROLLER_BUTTON_GUIDE},
+			{SLOT_L3, SDL_CONTROLLER_BUTTON_LEFTSTICK}, {SLOT_R3, SDL_CONTROLLER_BUTTON_RIGHTSTICK},
 		};
 		for(const auto &entry : buttons)
 			out.pad_active[entry.slot] = button(entry.button);
@@ -359,15 +344,31 @@ MotionSnapshot poll_motion_sdl() {
 		out.pad_ry = -norm(axis(SDL_CONTROLLER_AXIS_RIGHTY));
 	}
 	float data[3];
-	if(state.has_gyro && (SDL_GameControllerGetSensorData(state.controller, SDL_SENSOR_GYRO, data, 3) == 0)) {
+	if(state.has_gyro && state.want_gyro && (SDL_GameControllerGetSensorData(state.controller, SDL_SENSOR_GYRO, data, 3) == 0)) {
 		out.gyro_valid = true;
 		out.gyro = {data[0], data[1], data[2]};
 	}
-	if(state.has_accel && (SDL_GameControllerGetSensorData(state.controller, SDL_SENSOR_ACCEL, data, 3) == 0)) {
+	if(state.has_accel && state.want_accel && (SDL_GameControllerGetSensorData(state.controller, SDL_SENSOR_ACCEL, data, 3) == 0)) {
 		out.accel_valid = true;
 		out.accel = {data[0], data[1], data[2]};
 	}
 	return out;
+}
+
+void configure_motion_sdl(bool gyro, bool accel) {
+	const bool had_sensors = state.want_gyro || state.want_accel;
+	state.want_gyro = gyro;
+	state.want_accel = accel;
+	if(state.controller == nullptr)
+		return;
+	// Sensors that are not wanted are switched off on the controller, so it stops sending them
+	if(state.has_gyro)
+		SDL_GameControllerSetSensorEnabled(state.controller, SDL_SENSOR_GYRO, gyro ? SDL_TRUE : SDL_FALSE);
+	if(state.has_accel)
+		SDL_GameControllerSetSensorEnabled(state.controller, SDL_SENSOR_ACCEL, accel ? SDL_TRUE : SDL_FALSE);
+	// Sensors wanted again, but the controller in use has none: look for another one
+	if((gyro || accel) && (!had_sensors) && (!state.has_gyro) && (!state.has_accel))
+		close_controller();
 }
 
 void close_motion_sdl() {
@@ -394,6 +395,9 @@ std::string motion_backend_status() {
 
 MotionSnapshot poll_motion_sdl() {
 	return MotionSnapshot();
+}
+
+void configure_motion_sdl(bool, bool) {
 }
 
 void close_motion_sdl() {

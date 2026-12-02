@@ -14,6 +14,9 @@ enum InputRedirectionMenuOutAction{
 	IR_MENU_BACK,
 	IR_MENU_TOGGLE_ENABLED,
 	IR_MENU_IP_ADDRESS,
+	IR_MENU_MOUSE_SPEED_DEC,
+	IR_MENU_MOUSE_SPEED_INC,
+	IR_MENU_MOUSE_RIGHT_CLICK,
 };
 
 // Main Input Redirection menu: turn it on/off and open the IP address editor.
@@ -21,7 +24,7 @@ class InputRedirectionMenu : public OptionSelectionMenu {
 public:
 	InputRedirectionMenu(TextRectanglePool* text_pool);
 	~InputRedirectionMenu();
-	void prepare(float scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip);
+	void prepare(float scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click);
 	void insert_data();
 	InputRedirectionMenuOutAction selected_index = InputRedirectionMenuOutAction::IR_MENU_NO_ACTION;
 	void reset_output_option();
@@ -30,6 +33,7 @@ protected:
 	bool is_option_selectable(int index, int action);
 	size_t get_num_options();
 	std::string get_string_option(int index, int action);
+	bool is_option_inc_dec(int index);
 	void class_setup();
 private:
 	int *options_indexes;

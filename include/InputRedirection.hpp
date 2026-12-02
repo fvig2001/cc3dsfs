@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -45,6 +46,9 @@ enum Slot {
 	SLOT_ZL, SLOT_ZR,
 	SLOT_HOME, SLOT_POWER, SLOT_POWER_LONG,
 	SLOT_TOUCH1, SLOT_TOUCH2,
+	// The clicks of the left and right sticks. They are not sent to the 3DS: R3 held for a few seconds switches the
+	// virtual mouse on/off and is its left click, L3 held switches the motion data on/off and is its right click.
+	SLOT_L3, SLOT_R3,
 	SLOT_COUNT
 };
 
@@ -58,6 +62,24 @@ struct PhysicalInput {
 	uint8_t index = 0;
 	bool operator==(const PhysicalInput &o) const { return (kind == o.kind) && (index == o.index); }
 };
+
+// Which two controllers are the left and right Joy-Con of one pair, that are then handled as a single controller.
+// Text form (joycon_pair in the config): "none" (every controller is separate), "auto" (a Joy-Con (L) 057E:2006 and a
+// Joy-Con (R) 057E:2007) or "LEFT,RIGHT" with each side being a VID:PID ("057E:2006") or the number of the joystick
+// with a # in front ("#0"), when the Joy-Cons are not recognized by themselves.
+struct JoyconSelector {
+	bool by_index = false;
+	uint16_t vendor = 0, product = 0;
+	int index = -1;
+	bool operator==(const JoyconSelector &o) const { return (by_index == o.by_index) && (vendor == o.vendor) && (product == o.product) && (index == o.index); }
+};
+struct JoyconPair {
+	enum Mode { NONE, AUTO, MANUAL } mode = AUTO;
+	JoyconSelector left, right;
+	bool operator==(const JoyconPair &o) const { return (mode == o.mode) && (left == o.left) && (right == o.right); }
+};
+bool parse_joycon_pair(const std::string &text, JoyconPair &out);
+std::string format_joycon_pair(const JoyconPair &pair);
 
 // Maps the 3 axes a sensor reports to the 3 axes the 3DS expects: out[i] = sign[i] * in[src[i]].
 struct AxisMap {
@@ -93,6 +115,23 @@ struct Config {
 	bool motion_enabled = true;
 	// Use the buttons and sticks SDL reads from the controller used for motion (instead of SFML for that controller)
 	bool sdl_buttons = true;
+	// Gyroscope/accelerometer can be sent separately (motion_enabled turns both off). Turning one off also stops
+	// SDL from reading it from the controller, which saves Bluetooth traffic.
+	bool send_gyro = true;
+	bool send_accel = true;
+	// "active": only the controller used last is read (the others are ignored until they are used).
+	// "all": every connected controller is read at once and their inputs are merged.
+	bool all_controllers = false;
+	JoyconPair joycon_pair; // Default: auto
+	// Virtual mouse (Linux, through uinput): hold R3 (right stick click) for mouse_toggle_seconds to switch it on/off.
+	// While on, the right stick moves the system cursor, which can't leave the bottom screen (it is not sent to the
+	// 3DS), R3 is the left click and L3 the right click. Holding L3 for the same time turns the motion data on/off.
+	bool virtual_mouse = true;
+	bool virtual_mouse_right_click = true;
+	float mouse_toggle_seconds = 3.0f;
+	// Cursor speed with the stick fully tilted, in widths of the bottom screen per second. It follows the size of the
+	// bottom screen, so it feels the same on a 320x240 window and on a full screen one.
+	float virtual_mouse_speed = 1.0f;
 	float gyro_counts_per_dps = 14.375f; // 3DS raw gyro units per degree per second
 	float accel_counts_per_g = 512.0f;   // 3DS raw accelerometer units per g
 	float gyro_deadzone_dps = 0.5f;      // Rates below this are sent as 0 (kills the noise of a resting controller)
@@ -130,6 +169,8 @@ struct MotionSnapshot {
 	float pad_lx = 0.0f, pad_ly = 0.0f, pad_rx = 0.0f, pad_ry = 0.0f; // -1..1, up is positive (like RawState)
 	uint16_t pad_vendor = 0, pad_product = 0;
 	char pad_name[64] = {0}; // Name of the controller as SDL reports it
+	// SDL's own idea of a Joy-Con: a pair it joined into one controller, or a single one
+	enum JoyconKind { JOYCON_NONE, JOYCON_PAIR, JOYCON_LEFT, JOYCON_RIGHT } pad_joycon = JOYCON_NONE;
 };
 
 // What the joystick backend reports. Merged over all connected joysticks.
@@ -137,11 +178,23 @@ struct JoystickSnapshot {
 	bool any_connected = false;
 	std::array<bool, MAX_JOY_BUTTONS> buttons{};
 	std::array<float, NUM_JOY_AXES> axes{}; // -1.0 to 1.0, SFML sign convention
+	// The same for each connected joystick separately (buttons/axes above are the merge of all of them), so only the
+	// one in use can be read.
+	struct Device {
+		unsigned int index = 0;
+		uint16_t vendor = 0, product = 0;
+		bool buttons_present = false;
+		std::array<bool, MAX_JOY_BUTTONS> buttons{};
+		std::array<float, NUM_JOY_AXES> axes{};
+	};
+	std::vector<Device> devices;
 };
 
 // Implemented in InputRedirectionSDL.cpp. Only call both from the same thread (the sender thread does).
 // Without SDL2 support compiled in, poll_motion_sdl() always reports no motion.
 MotionSnapshot poll_motion_sdl();
+// Tells which sensors are used, so the other ones are not enabled on the controller (less data over Bluetooth)
+void configure_motion_sdl(bool gyro, bool accel);
 void close_motion_sdl();
 bool motion_backend_available();
 // Joysticks SDL reads the buttons of are skipped by the SFML backend, so a controller is never read twice.
@@ -206,6 +259,20 @@ private:
 	struct Impl;
 	Impl *impl;
 };
+
+// The virtual mouse. The real one (Linux uinput) is in InputRedirectionMouse.cpp; tests use a fake one.
+class MouseBackend {
+public:
+	virtual ~MouseBackend() {}
+	// Returns false (with a text explaining why) if the mouse can't be created, for example without access to /dev/uinput
+	virtual bool open(std::string &error) = 0;
+	virtual void move_relative(int dx, int dy) = 0;
+	virtual void set_buttons(bool left, bool right) = 0;
+	// Puts the cursor at a position of the desktop (pixels from its top left corner)
+	virtual void move_absolute(int x, int y, int desktop_width, int desktop_height) = 0;
+};
+// nullptr where there is no implementation (everything but Linux)
+MouseBackend *create_system_mouse_backend();
 
 // Controller profiles: settings that only apply while a given controller (identified by its USB VID:PID) is the
 // one read through SDL, on top of input_redirection.cfg. They live in their own file, input_redirection_controllers.cfg:
@@ -279,11 +346,25 @@ public:
 	// Called from the thread(s) which pump the window events.
 	// Where the motion samples come from. Called from the sender thread, so the backend can keep thread-bound state.
 	// Set before start(). close_fn is called from the same thread when the sender stops.
-	void set_motion_source(std::function<MotionSnapshot()> poll_fn, std::function<void()> close_fn);
+	void set_motion_source(std::function<MotionSnapshot()> poll_fn, std::function<void()> close_fn, std::function<void(bool, bool)> configure_fn = nullptr);
+	// Replaces the virtual mouse implementation (tests). Takes ownership. Set before start().
+	void set_mouse_backend(MouseBackend *backend);
+	bool is_mouse_mode_active() const;
+	// Messages for the user (virtual mouse on/off, motion data on/off...), one per call. kind: 0 normal, 1 success, 2 error.
+	bool consume_notification(std::string &text, int &kind);
+	// Told by the window showing the bottom screen at every poll, while the virtual mouse is on: where that screen is on
+	// the desktop (pixels), how big the desktop is, and where the system cursor is. The cursor is kept inside the area.
+	void set_mouse_area(int x, int y, int width, int height, int desktop_width, int desktop_height);
+	void set_mouse_actual_position(int x, int y);
+	// The motion data was turned off with L3 (see Config::virtual_mouse)
+	bool is_motion_turned_off() const;
 	// File with the controller profiles (empty = no profiles). Set before start().
 	void set_profiles_path(const std::string &path);
 	// What the profile system did last (which profile is in use, one was added, problems in the file...)
 	std::string get_profile_status() const;
+	// How long reading the controller sensors takes (the sender waits for it): average and maximum in microseconds
+	// since the last call. Returns false if nothing was read.
+	bool consume_motion_poll_stats(double &average_us, double &maximum_us);
 	void update_joystick(const JoystickSnapshot &snapshot);
 	JoystickSnapshot get_joystick_snapshot() const;
 	void get_last_frame(uint8_t out[FRAME_SIZE]) const; // Last frame built for sending (debugging)
@@ -321,9 +402,74 @@ private:
 	bool input_dirty = false; // Something changed: send now instead of waiting for the next tick
 	std::function<MotionSnapshot()> motion_poll;
 	std::function<void()> motion_close;
+	std::function<void(bool, bool)> motion_configure;
+	double motion_poll_total_us = 0.0;
+	double motion_poll_max_us = 0.0;
+	uint32_t motion_poll_count = 0;
 	std::string profiles_path;
 	std::string profile_status = "no controller read through SDL yet";
 	uint32_t config_revision = 0; // Bumped every time the config changes
+
+	// R3 / L3 handling: virtual mouse and motion data switches. mouse_state is only used by the sender thread; what
+	// the windows tell (area, cursor) and the notifications are shared and protected by mouse_mtx.
+	struct MouseState {
+		bool active = false;
+		double r3_hold_seconds = 0.0, l3_hold_seconds = 0.0;
+		bool r3_need_release = false, l3_need_release = false; // After a switch: ignore the button until released
+		// A click: nothing is sent when the button goes down, so that holding it for a switch doesn't click. It is sent
+		// when the button is released (as a short press), or as soon as the stick moves (a drag).
+		struct Click {
+			enum State { IDLE, PENDING, DOWN, TAP } state = IDLE;
+			double tap_remaining = 0.0;
+		};
+		Click left, right;                      // R3, L3
+		bool left_sent = false, right_sent = false;
+		// Position of the cursor in the bottom screen, 0 to 1 on each axis (so it follows the screen when it changes)
+		double u = 0.0, v = 0.0;
+		double remainder_x = 0.0, remainder_y = 0.0; // Only used without an area (relative movements)
+		bool command_valid = false;
+		int command_x = 0, command_y = 0;       // Where the cursor was last put
+		int command_area[4] = {0, 0, 0, 0};     // The area it was computed for
+		bool feedback_ok = false;               // The cursor was seen where it was put: its position can be trusted
+		double mismatch_seconds = 0.0;
+		std::chrono::steady_clock::time_point last_update{};
+	};
+	MouseState mouse_state;
+	mutable std::mutex mouse_mtx;
+	std::unique_ptr<MouseBackend> mouse_backend;
+	bool mouse_backend_open = false;
+	bool mouse_mode_active = false;
+	struct Notification { std::string text; int kind; };
+	std::vector<Notification> notifications;
+	struct MouseArea {
+		bool valid = false;
+		int x = 0, y = 0, width = 0, height = 0, desktop_width = 0, desktop_height = 0;
+		std::chrono::steady_clock::time_point time{};
+	} mouse_area;
+	struct ActualPointer {
+		bool valid = false;
+		int x = 0, y = 0;
+		std::chrono::steady_clock::time_point time{};
+	} actual_pointer;
+	std::atomic<bool> motion_user_off{false};
+	void update_special_buttons(RawState &raw, const Config &cfg);
+	void notify(const std::string &text, int kind);
+
+	// Which controller is the one in use (config.all_controllers = false)
+	struct ActiveController {
+		// source 0 is the SDL controller, source 1 + i is SFML joystick i
+		int source = -1;                        // -1: none used yet
+		std::chrono::steady_clock::time_point sdl_activity{};
+		std::array<std::chrono::steady_clock::time_point, 16> sfml_activity{};
+		JoystickSnapshot::Device previous[16];
+		bool previous_valid[16] = {};
+		std::array<bool, SLOT_COUNT> previous_sdl_buttons{};
+		float previous_sdl_axes[4] = {};
+		bool previous_sdl_valid = false;
+	};
+	ActiveController active_controller;
+	// Fills what is read from the joysticks for the frame: all of them merged, or only the one in use
+	JoystickSnapshot select_joystick_snapshot(const JoystickSnapshot &snapshot, const MotionSnapshot &motion, const Config &cfg, bool &sdl_selected);
 	Status status = Status::DISABLED;
 	Status last_reported_status = Status::DISABLED;
 	std::atomic<bool> touch_redirect_active{false};
