@@ -1275,12 +1275,18 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 	};
 	auto command_position = [&]() {
 		const MouseArea &a = this->mouse_area;
-		st.command_x = a.x + (int)std::lround(st.u * (a.width - 1));
-		st.command_y = a.y + (int)std::lround(st.v * (a.height - 1));
+		const int x = a.x + (int)std::lround(st.u * (a.width - 1));
+		const int y = a.y + (int)std::lround(st.v * (a.height - 1));
+		// Stick noise can change u/v by a fraction of a pixel on every sender tick.
+		// Only send an absolute uinput event when the actual desktop pixel changes.
+		const bool pixel_changed = (!st.command_valid) || (x != st.command_x) || (y != st.command_y);
+		st.command_x = x;
+		st.command_y = y;
 		st.command_area[0] = a.x; st.command_area[1] = a.y; st.command_area[2] = a.width; st.command_area[3] = a.height;
 		st.command_valid = true;
 		st.mismatch_seconds = 0.0;
-		this->mouse_backend->move_absolute(st.command_x, st.command_y, a.desktop_width, a.desktop_height);
+		if(pixel_changed)
+			this->mouse_backend->move_absolute(x, y, a.desktop_width, a.desktop_height);
 	};
 
 	// ---- Hold R3: virtual mouse on/off. Hold L3: motion data on/off. ----
