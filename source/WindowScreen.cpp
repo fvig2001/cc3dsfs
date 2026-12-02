@@ -13,7 +13,9 @@
 #include "devicecapture.hpp"
 #include <conversions.hpp>
 #include "InputRedirection.hpp"
-
+#ifdef None
+#undef None
+#endif
 #define LEFT_ROUNDED_PADDING 5
 #define RIGHT_ROUNDED_PADDING 5
 #define TOP_ROUNDED_PADDING 5
@@ -2041,6 +2043,15 @@ bool WindowScreen::ir_bottom_screen_area_on_desktop(int &x, int &y, int &width, 
 }
 
 void WindowScreen::ir_publish_mouse_state() {
+	// Publishing the bound area queries X11 for the client origin and the current
+	// pointer position. These are synchronous server round-trips; doing both on
+	// every window poll can stall the capture/render loop. The area is effectively
+	// static between window/layout changes, so refresh it at 10 Hz instead.
+	const auto now = std::chrono::steady_clock::now();
+	if((this->last_ir_mouse_publish_time.time_since_epoch().count() != 0) &&
+		(std::chrono::duration_cast<std::chrono::milliseconds>(now - this->last_ir_mouse_publish_time).count() < 250))
+		return;
+	this->last_ir_mouse_publish_time = now;
 	if((this->shared_data == NULL) || (this->shared_data->ir_manager == NULL))
 		return;
 	// Only a window showing the bottom screen knows where it is

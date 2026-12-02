@@ -260,6 +260,7 @@ private:
 	std::chrono::time_point<std::chrono::high_resolution_clock> last_draw_time;
 	FPSArray poll_fps;
 	std::chrono::time_point<std::chrono::high_resolution_clock> last_poll_time;
+	std::chrono::steady_clock::time_point last_ir_mouse_publish_time{};
 	std::chrono::time_point<std::chrono::high_resolution_clock> last_menu_change_time;
 	std::chrono::time_point<std::chrono::high_resolution_clock> last_data_format_change_time;
 	int curr_frame_texture_pos = 0;
