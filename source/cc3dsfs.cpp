@@ -943,7 +943,7 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 		ir_manager.set_config(ir_config);
 	}
 	if(ir::motion_backend_available())
-		ir_manager.set_motion_source(ir::poll_motion_sdl, ir::close_motion_sdl);
+		ir_manager.set_motion_source(ir::poll_motion_sdl, ir::close_motion_sdl, ir::configure_motion_sdl);
 	ir_manager.start();
 	ctl::Server control_server;
 	bool did_first_connection = false;
@@ -1215,6 +1215,12 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 			const auto ir_debug_motion_now = std::chrono::steady_clock::now();
 			if(ir_debug_motion_now - ir_debug_motion_time >= std::chrono::milliseconds(500)) {
 				ir_debug_motion_time = ir_debug_motion_now;
+				// What the virtual mouse costs, when it is on: asking the window system where things are (the window does
+				// it now and then), and how many cursor position events are sent to the system
+				uint32_t ir_mouse_queries, ir_mouse_events;
+				double ir_mouse_average_us, ir_mouse_maximum_us;
+				if(ir_manager.is_mouse_mode_active() && ir_manager.consume_mouse_stats(ir_mouse_queries, ir_mouse_average_us, ir_mouse_maximum_us, ir_mouse_events))
+					ActualConsoleOutText("IR debug: virtual mouse: " + std::to_string(ir_mouse_events) + " cursor moves, " + std::to_string(ir_mouse_queries) + " window system queries (" + std::to_string((int)ir_mouse_average_us) + " us on average, " + std::to_string((int)ir_mouse_maximum_us) + " us at most) in the last 0.5 s");
 				// How long the sender waits for the controller (a slow one delays the buttons too)
 				double ir_poll_average_us, ir_poll_maximum_us;
 				if(ir_manager.consume_motion_poll_stats(ir_poll_average_us, ir_poll_maximum_us))
