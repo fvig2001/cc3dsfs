@@ -1993,7 +1993,8 @@ bool WindowScreen::ir_map_to_touch(sf::Vector2i window_pos, int &x, int &y) {
 	return true;
 }
 
-bool WindowScreen::ir_bottom_screen_area_on_desktop(int &x, int &y, int &width, int &height) {
+// Where the bottom screen is inside the window, in window pixels. Pure arithmetic: no call to the window system.
+bool WindowScreen::ir_bottom_screen_local_area(int &x, int &y, int &width, int &height, int &window_width, int &window_height) {
 	if(!this->m_win.isOpen())
 		return false;
 	const sf::RectangleShape &rect = this->m_out_rect_bot.out_rect;
@@ -2020,52 +2021,78 @@ bool WindowScreen::ir_bottom_screen_area_on_desktop(int &x, int &y, int &width, 
 	max_y = std::min(max_y, (int)win_size.y);
 	if((max_x - min_x < 2) || (max_y - min_y < 2))
 		return false;
-	// SFML's window position is not consistently the client-area origin on X11:
-	// depending on the window manager, it can include the frame/title-bar offset.
-	// The virtual mouse uses desktop (root-window) coordinates, so obtain the
-	// actual client origin from X11 before adding the pixel position inside SFML.
-	sf::Vector2i win_pos = this->m_win.getPosition();
+	x = min_x;
+	y = min_y;
+	width = max_x - min_x;
+	height = max_y - min_y;
+	window_width = (int)win_size.x;
+	window_height = (int)win_size.y;
+	return true;
+}
+
+void WindowScreen::ir_window_origin_on_desktop(int &x, int &y) {
 #if defined(__linux__) && defined(XLIB_BASED)
+	// SFML's window position is not consistently the client-area origin on X11: depending on the window manager, it
+	// can include the frame/title-bar offset. The virtual mouse uses desktop (root-window) coordinates, so the real
+	// client origin is asked to X11 directly (one request, without SFML's own position query first).
 	static Display *x_display = XOpenDisplay(nullptr);
 	if(x_display != nullptr) {
 		int root_x = 0, root_y = 0;
 		::Window child = 0;
 		if(XTranslateCoordinates(x_display, static_cast<::Window>(this->m_win.getNativeHandle()),
-			DefaultRootWindow(x_display), 0, 0, &root_x, &root_y, &child))
-			win_pos = sf::Vector2i(root_x, root_y);
+			DefaultRootWindow(x_display), 0, 0, &root_x, &root_y, &child)) {
+			x = root_x;
+			y = root_y;
+			return;
+		}
 	}
 #endif
-	x = win_pos.x + min_x;
-	y = win_pos.y + min_y;
-	width = max_x - min_x;
-	height = max_y - min_y;
-	return true;
+	const sf::Vector2i win_pos = this->m_win.getPosition();
+	x = win_pos.x;
+	y = win_pos.y;
 }
 
+// Tells the virtual mouse where the bottom screen is and where the cursor is, so it can keep the cursor in the screen.
+// Called at every poll, but it only asks the window system (which waits for a reply and can stall drawing) when it is
+// needed: the screen moved or changed size, the right stick just started moving the cursor, or now and then.
 void WindowScreen::ir_publish_mouse_state() {
-	// Publishing the bound area queries X11 for the client origin and the current
-	// pointer position. These are synchronous server round-trips; doing both on
-	// every window poll can stall the capture/render loop. The area is effectively
-	// static between window/layout changes, so refresh it at 10 Hz instead.
-	const auto now = std::chrono::steady_clock::now();
-	if((this->last_ir_mouse_publish_time.time_since_epoch().count() != 0) &&
-		(std::chrono::duration_cast<std::chrono::milliseconds>(now - this->last_ir_mouse_publish_time).count() < 250))
-		return;
-	this->last_ir_mouse_publish_time = now;
 	if((this->shared_data == NULL) || (this->shared_data->ir_manager == NULL))
 		return;
 	// Only a window showing the bottom screen knows where it is
 	if((this->m_stype == ScreenType::TOP) || this->display_data->last_connected_ds || (!this->m_win.isOpen()))
 		return;
-	if(!this->shared_data->ir_manager->is_mouse_mode_active())
+	ir::Manager *manager = this->shared_data->ir_manager;
+	if(!manager->is_mouse_mode_active()) {
+		// Next time it is switched on, everything is asked again
+		this->ir_mouse_scheduler.reset();
+		this->ir_mouse_layout_valid = false;
 		return;
-	int x, y, width, height;
-	if(!this->ir_bottom_screen_area_on_desktop(x, y, width, height))
+	}
+	int x, y, width, height, window_width, window_height;
+	if(!this->ir_bottom_screen_local_area(x, y, width, height, window_width, window_height))
 		return;
-	const sf::VideoMode desktop = sf::VideoMode::getDesktopMode();
-	this->shared_data->ir_manager->set_mouse_area(x, y, width, height, (int)desktop.size.x, (int)desktop.size.y);
+	const int layout[6] = {x, y, width, height, window_width, window_height};
+	const bool layout_changed = (!this->ir_mouse_layout_valid) || (memcmp(layout, this->ir_mouse_layout, sizeof(layout)) != 0);
+	const auto now = std::chrono::steady_clock::now();
+	if(!this->ir_mouse_scheduler.due(now, layout_changed, manager->is_mouse_stick_active(300)))
+		return;
+
+	int origin_x, origin_y;
+	this->ir_window_origin_on_desktop(origin_x, origin_y);
+	// The size of the desktop hardly ever changes: asked every few seconds
+	if((this->ir_mouse_desktop[0] <= 0) || (std::chrono::duration<double>(now - this->ir_mouse_desktop_time).count() >= 10.0)) {
+		const sf::VideoMode desktop = sf::VideoMode::getDesktopMode();
+		this->ir_mouse_desktop[0] = (int)desktop.size.x;
+		this->ir_mouse_desktop[1] = (int)desktop.size.y;
+		this->ir_mouse_desktop_time = now;
+	}
+	manager->set_mouse_area(origin_x + x, origin_y + y, width, height, this->ir_mouse_desktop[0], this->ir_mouse_desktop[1]);
 	const sf::Vector2i pointer = sf::Mouse::getPosition();
-	this->shared_data->ir_manager->set_mouse_actual_position(pointer.x, pointer.y);
+	manager->set_mouse_actual_position(pointer.x, pointer.y);
+	memcpy(this->ir_mouse_layout, layout, sizeof(layout));
+	this->ir_mouse_layout_valid = true;
+	this->ir_mouse_scheduler.queried(now);
+	manager->report_mouse_gui_cost(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - now).count());
 }
 
 void WindowScreen::ir_release() {

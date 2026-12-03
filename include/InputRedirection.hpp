@@ -132,6 +132,9 @@ struct Config {
 	// Cursor speed with the stick fully tilted, in widths of the bottom screen per second. It follows the size of the
 	// bottom screen, so it feels the same on a 320x240 window and on a full screen one.
 	float virtual_mouse_speed = 1.0f;
+	// How many times per second at most the system cursor is moved. Every move makes the system redraw the cursor and
+	// tell the windows under it: lower it if drawing is slow while the virtual mouse is on.
+	int virtual_mouse_update_hz = 60;
 	float gyro_counts_per_dps = 14.375f; // 3DS raw gyro units per degree per second
 	float accel_counts_per_g = 512.0f;   // 3DS raw accelerometer units per g
 	float gyro_deadzone_dps = 0.5f;      // Rates below this are sent as 0 (kills the noise of a resting controller)
@@ -260,6 +263,23 @@ private:
 	Impl *impl;
 };
 
+// Decides when the window has to ask the system where it is and where the cursor is (calls that wait for the window
+// system and can stall drawing): when the layout changed, when the stick starts moving, and otherwise only now and
+// then. Not at every poll.
+class MouseQueryScheduler {
+public:
+	// True when the queries must be done now. Call queried() right after doing them.
+	bool due(std::chrono::steady_clock::time_point now, bool layout_changed, bool stick_active);
+	void queried(std::chrono::steady_clock::time_point now);
+	void reset();
+	static constexpr double IDLE_SECONDS = 1.0;   // Stick at rest: a window moved or a real mouse used is noticed within this
+	static constexpr double MOVING_SECONDS = 3.0; // Stick moving: the cursor is being driven, only keep the area fresh
+private:
+	bool valid = false;
+	bool stick_was_active = false;
+	std::chrono::steady_clock::time_point last{};
+};
+
 // The virtual mouse. The real one (Linux uinput) is in InputRedirectionMouse.cpp; tests use a fake one.
 class MouseBackend {
 public:
@@ -349,7 +369,13 @@ public:
 	void set_motion_source(std::function<MotionSnapshot()> poll_fn, std::function<void()> close_fn, std::function<void(bool, bool)> configure_fn = nullptr);
 	// Replaces the virtual mouse implementation (tests). Takes ownership. Set before start().
 	void set_mouse_backend(MouseBackend *backend);
-	bool is_mouse_mode_active() const;
+	bool is_mouse_mode_active() const { return this->mouse_mode_flag.load(); }
+	// The right stick moved (to move the cursor) in the last milliseconds
+	bool is_mouse_stick_active(int within_milliseconds) const;
+	// Diagnostics: what the virtual mouse costs. The window reports how long its queries took, and the number of
+	// cursor position events sent to the system is counted. Returns false when there is nothing new.
+	void report_mouse_gui_cost(double microseconds);
+	bool consume_mouse_stats(uint32_t &gui_queries, double &gui_average_us, double &gui_maximum_us, uint32_t &position_events);
 	// Messages for the user (virtual mouse on/off, motion data on/off...), one per call. kind: 0 normal, 1 success, 2 error.
 	bool consume_notification(std::string &text, int &kind);
 	// Told by the window showing the bottom screen at every poll, while the virtual mouse is on: where that screen is on
@@ -428,10 +454,13 @@ private:
 		double u = 0.0, v = 0.0;
 		double remainder_x = 0.0, remainder_y = 0.0; // Only used without an area (relative movements)
 		bool command_valid = false;
+		bool command_dirty = false;             // The cursor has to go somewhere else, waiting for the minimum time between moves
+		std::chrono::steady_clock::time_point last_command_time{};
 		int command_x = 0, command_y = 0;       // Where the cursor was last put
 		int command_area[4] = {0, 0, 0, 0};     // The area it was computed for
 		bool feedback_ok = false;               // The cursor was seen where it was put: its position can be trusted
 		double mismatch_seconds = 0.0;
+		std::chrono::steady_clock::time_point last_sample_checked{}; // Cursor reading already compared
 		std::chrono::steady_clock::time_point last_update{};
 	};
 	MouseState mouse_state;
@@ -452,6 +481,11 @@ private:
 		std::chrono::steady_clock::time_point time{};
 	} actual_pointer;
 	std::atomic<bool> motion_user_off{false};
+	std::atomic<bool> mouse_mode_flag{false};
+	std::atomic<int64_t> mouse_stick_active_ms{-100000}; // steady clock (ms) of the last time the stick moved the cursor
+	std::atomic<uint32_t> mouse_position_events{0};
+	double mouse_gui_total_us = 0.0, mouse_gui_max_us = 0.0;
+	uint32_t mouse_gui_queries = 0;
 	void update_special_buttons(RawState &raw, const Config &cfg);
 	void notify(const std::string &text, int kind);
 

@@ -304,6 +304,7 @@ int save_config(const std::string &path, const Config &config) {
 	file << "virtual_mouse_right_click=" << config.virtual_mouse_right_click << std::endl;
 	file << "mouse_toggle_seconds=" << config.mouse_toggle_seconds << std::endl;
 	file << "virtual_mouse_speed=" << config.virtual_mouse_speed << std::endl;
+	file << "virtual_mouse_update_hz=" << config.virtual_mouse_update_hz << std::endl;
 	file << "gyro_counts_per_dps=" << config.gyro_counts_per_dps << std::endl;
 	file << "accel_counts_per_g=" << config.accel_counts_per_g << std::endl;
 	file << "gyro_deadzone_dps=" << config.gyro_deadzone_dps << std::endl;
@@ -358,6 +359,7 @@ SettingResult apply_config_setting(Config &config, const std::string &key, const
 	if(key == "virtual_mouse") return set_bool(config.virtual_mouse);
 	if(key == "mouse_toggle_seconds") return parse_float(value, config.mouse_toggle_seconds, 0.5f, 30.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
 	if(key == "virtual_mouse_right_click") return set_bool(config.virtual_mouse_right_click);
+	if(key == "virtual_mouse_update_hz") return set_int(config.virtual_mouse_update_hz, 10, 120);
 	if(key == "virtual_mouse_speed") return parse_float(value, config.virtual_mouse_speed, 0.1f, 10.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
 	if(key == "gyro_counts_per_dps") return parse_float(value, config.gyro_counts_per_dps, 0.1f, 1000.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
 	if(key == "accel_counts_per_g") return parse_float(value, config.accel_counts_per_g, 1.0f, 30000.0f) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
@@ -1195,9 +1197,48 @@ void Manager::set_mouse_backend(MouseBackend *backend) {
 	this->mouse_backend_open = false;
 }
 
-bool Manager::is_mouse_mode_active() const {
+bool Manager::is_mouse_stick_active(int within_milliseconds) const {
+	const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	return (now_ms - this->mouse_stick_active_ms.load()) <= within_milliseconds;
+}
+
+void Manager::report_mouse_gui_cost(double microseconds) {
 	std::lock_guard<std::mutex> lock(this->mouse_mtx);
-	return this->mouse_mode_active;
+	this->mouse_gui_total_us += microseconds;
+	this->mouse_gui_max_us = std::max(this->mouse_gui_max_us, microseconds);
+	this->mouse_gui_queries++;
+}
+
+bool Manager::consume_mouse_stats(uint32_t &gui_queries, double &gui_average_us, double &gui_maximum_us, uint32_t &position_events) {
+	std::lock_guard<std::mutex> lock(this->mouse_mtx);
+	position_events = this->mouse_position_events.exchange(0);
+	gui_queries = this->mouse_gui_queries;
+	gui_average_us = (this->mouse_gui_queries > 0) ? (this->mouse_gui_total_us / this->mouse_gui_queries) : 0.0;
+	gui_maximum_us = this->mouse_gui_max_us;
+	const bool something = (gui_queries > 0) || (position_events > 0);
+	this->mouse_gui_total_us = this->mouse_gui_max_us = 0.0;
+	this->mouse_gui_queries = 0;
+	return something;
+}
+
+// ---- when the window asks the system about the screen and the cursor ----
+bool MouseQueryScheduler::due(std::chrono::steady_clock::time_point now, bool layout_changed, bool stick_active) {
+	const bool stick_started = stick_active && (!this->stick_was_active);
+	this->stick_was_active = stick_active;
+	if((!this->valid) || layout_changed || stick_started)
+		return true;
+	const double seconds = std::chrono::duration<double>(now - this->last).count();
+	return seconds >= (stick_active ? MOVING_SECONDS : IDLE_SECONDS);
+}
+
+void MouseQueryScheduler::queried(std::chrono::steady_clock::time_point now) {
+	this->valid = true;
+	this->last = now;
+}
+
+void MouseQueryScheduler::reset() {
+	this->valid = false;
+	this->stick_was_active = false;
 }
 
 bool Manager::is_motion_turned_off() const {
@@ -1244,7 +1285,9 @@ void Manager::set_mouse_actual_position(int x, int y) {
 static const double MOUSE_MAX_STEP_SECONDS = 0.05;
 static const double MOUSE_TAP_SECONDS = 0.06;           // A click lasts this long at least: the 3DS is told 100+ times per second
 static const float MOUSE_STICK_MOVING = 0.4f;           // Stick tilt that means "moving", not just the wobble of pressing it
-static const double MOUSE_AREA_STALE_SECONDS = 0.5;     // The window stopped telling where the screen is
+static const double MOUSE_AREA_STALE_SECONDS = 6.0;     // The window stopped telling where the screen is (it only asks now and then)
+static const double MOUSE_REST_BEFORE_CHECK = 0.3;      // The cursor must not have been moved by us for this long to compare it with where it is
+static const double MOUSE_SAMPLE_DELAY = 0.1;           // ... and the position must have been read this long after the last move
 static const double MOUSE_MISMATCH_SECONDS = 0.25;      // The cursor was somewhere else for this long: something else moved it
 static const int MOUSE_POSITION_TOLERANCE = 3;          // Pixels
 static const double MOUSE_FALLBACK_WIDTH = 320.0;       // Speed reference when the screen size is unknown (3DS bottom screen)
@@ -1273,20 +1316,30 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 	auto area_is_current = [&]() {
 		return this->mouse_area.valid && (std::chrono::duration<double>(now - this->mouse_area.time).count() < MOUSE_AREA_STALE_SECONDS);
 	};
-	auto command_position = [&]() {
+	auto command_position = [&](bool force) {
 		const MouseArea &a = this->mouse_area;
 		const int x = a.x + (int)std::lround(st.u * (a.width - 1));
 		const int y = a.y + (int)std::lround(st.v * (a.height - 1));
-		// Stick noise can change u/v by a fraction of a pixel on every sender tick.
-		// Only send an absolute uinput event when the actual desktop pixel changes.
-		const bool pixel_changed = (!st.command_valid) || (x != st.command_x) || (y != st.command_y);
+		const bool same_area = st.command_valid && (st.command_area[0] == a.x) && (st.command_area[1] == a.y) &&
+			(st.command_area[2] == a.width) && (st.command_area[3] == a.height);
+		if(same_area && (x == st.command_x) && (y == st.command_y)) {
+			st.command_dirty = false; // Already there: nothing to tell the system
+			return;
+		}
+		const bool waited = std::chrono::duration<double>(now - st.last_command_time).count() >= (1.0 / std::max(cfg.virtual_mouse_update_hz, 1));
+		if((!force) && same_area && (!waited)) {
+			st.command_dirty = true; // Sent a little later: no more position events per second than virtual_mouse_update_hz
+			return;
+		}
 		st.command_x = x;
 		st.command_y = y;
 		st.command_area[0] = a.x; st.command_area[1] = a.y; st.command_area[2] = a.width; st.command_area[3] = a.height;
 		st.command_valid = true;
+		st.command_dirty = false;
+		st.last_command_time = now;
 		st.mismatch_seconds = 0.0;
-		if(pixel_changed)
-			this->mouse_backend->move_absolute(x, y, a.desktop_width, a.desktop_height);
+		this->mouse_position_events++;
+		this->mouse_backend->move_absolute(x, y, a.desktop_width, a.desktop_height);
 	};
 
 	// ---- Hold R3: virtual mouse on/off. Hold L3: motion data on/off. ----
@@ -1316,6 +1369,7 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 			release_buttons();
 			st.active = false;
 			this->mouse_mode_active = false;
+			this->mouse_mode_flag = false;
 			this->notify("Virtual mouse off (disabled in the settings)", 0);
 		}
 		st.r3_hold_seconds = 0.0;
@@ -1326,6 +1380,7 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 			release_buttons();
 			st.active = false;
 			this->mouse_mode_active = false;
+			this->mouse_mode_flag = false;
 			this->notify("Virtual mouse off", 0);
 		}
 		else {
@@ -1339,6 +1394,7 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 			if(this->mouse_backend_open) {
 				st.active = true;
 				this->mouse_mode_active = true;
+				this->mouse_mode_flag = true;
 				st.u = st.v = 0.0;             // Starts at the top left corner of the bottom screen
 				st.remainder_x = st.remainder_y = 0.0;
 				st.command_valid = false;
@@ -1388,20 +1444,26 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 		move_y = (double)(-ry / stick_length) * widths_per_second * dt; // Stick up is positive, screen down is
 	}
 
+	if(stick_length > 0.0f)
+		this->mouse_stick_active_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+
 	if(area_ok) {
 		// The cursor can't leave the area: its position is kept in the area and the system cursor is put there
 		const bool area_changed = (!st.command_valid) || (st.command_area[0] != area.x) || (st.command_area[1] != area.y) ||
 			(st.command_area[2] != area.width) || (st.command_area[3] != area.height);
-		// Something else moved the cursor (a real mouse): follow it if it is in the area, else go back to the corner
-		if((!area_changed) && this->actual_pointer.valid && st.command_valid) {
-			const int dx = this->actual_pointer.x - st.command_x, dy = this->actual_pointer.y - st.command_y;
-			if((std::abs(dx) <= MOUSE_POSITION_TOLERANCE) && (std::abs(dy) <= MOUSE_POSITION_TOLERANCE)) {
-				st.feedback_ok = true;
-				st.mismatch_seconds = 0.0;
-			}
-			else if(st.feedback_ok) {
-				st.mismatch_seconds += dt;
-				if(st.mismatch_seconds >= MOUSE_MISMATCH_SECONDS) {
+		// Something else moved the cursor (a real mouse): follow it if it is in the area, else go back to the corner.
+		// The window only reads the cursor position now and then, so that reading is only compared with where the
+		// cursor was put when it could have arrived there: we have not moved it for a moment, and the position was
+		// read after that. While the stick is moving the cursor, the reading is always behind and means nothing.
+		if((!area_changed) && this->actual_pointer.valid && st.command_valid && (!st.command_dirty)) {
+			const double since_command = std::chrono::duration<double>(now - st.last_command_time).count();
+			const double sample_after_command = std::chrono::duration<double>(this->actual_pointer.time - st.last_command_time).count();
+			if((since_command >= MOUSE_REST_BEFORE_CHECK) && (sample_after_command >= MOUSE_SAMPLE_DELAY) && (this->actual_pointer.time != st.last_sample_checked)) {
+				st.last_sample_checked = this->actual_pointer.time; // Each reading is looked at once
+				const int dx = this->actual_pointer.x - st.command_x, dy = this->actual_pointer.y - st.command_y;
+				if((std::abs(dx) <= MOUSE_POSITION_TOLERANCE) && (std::abs(dy) <= MOUSE_POSITION_TOLERANCE))
+					st.feedback_ok = true;
+				else if(st.feedback_ok) {
 					const int px = this->actual_pointer.x - area.x, py = this->actual_pointer.y - area.y;
 					if((px >= 0) && (py >= 0) && (px < area.width) && (py < area.height)) {
 						st.u = (area.width > 1) ? ((double)px / (area.width - 1)) : 0.0;
@@ -1409,7 +1471,7 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 					}
 					else
 						st.u = st.v = 0.0;
-					command_position();
+					command_position(true);
 				}
 			}
 		}
@@ -1417,8 +1479,8 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 		const double old_u = st.u, old_v = st.v;
 		st.u = std::min(std::max(st.u + move_x, 0.0), 1.0);
 		st.v = std::min(std::max(st.v + move_y * ((double)area.width / (double)area.height), 0.0), 1.0);
-		if(area_changed || (st.u != old_u) || (st.v != old_v))
-			command_position();
+		if(area_changed || (st.u != old_u) || (st.v != old_v) || st.command_dirty)
+			command_position(area_changed);
 	}
 	else {
 		// No window showing the bottom screen (or it doesn't say where it is): relative moves, not kept in an area

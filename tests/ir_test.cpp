@@ -801,6 +801,9 @@ static void test_joycon_pair_and_config_keys() {
 	CHECK(apply_config_setting(cfg, "virtual_mouse_speed", "99") == SettingResult::APPLIED); CHECK(std::fabs(cfg.virtual_mouse_speed - 10.0f) < 0.001f);
 	CHECK(apply_config_setting(cfg, "virtual_mouse_speed", "2.5") == SettingResult::APPLIED);
 	CHECK(apply_config_setting(cfg, "virtual_mouse_right_click", "0") == SettingResult::APPLIED); CHECK(!cfg.virtual_mouse_right_click);
+	CHECK(apply_config_setting(cfg, "virtual_mouse_update_hz", "30") == SettingResult::APPLIED); CHECK_EQ(cfg.virtual_mouse_update_hz, 30);
+	CHECK(apply_config_setting(cfg, "virtual_mouse_update_hz", "1000") == SettingResult::APPLIED); CHECK_EQ(cfg.virtual_mouse_update_hz, 120);
+	CHECK(apply_config_setting(cfg, "virtual_mouse_update_hz", "30") == SettingResult::APPLIED);
 	CHECK(apply_config_setting(cfg, "mouse_speed", "800") == SettingResult::UNKNOWN_KEY); // The old pixels per second setting is gone
 	// The stick clicks are called L3 and R3 (they were special1 and special2 before: still understood)
 	CHECK(apply_config_setting(cfg, "bind_l3", "button:12") == SettingResult::APPLIED);
@@ -971,16 +974,28 @@ static void test_joycon_pair_is_one_controller() {
 // Plays the part of the window showing the bottom screen: tells where it is and where the cursor is
 struct FakeWindow {
 	std::atomic<int> x{100}, y{200}, w{320}, h{240};
+	std::atomic<int> pointer_period_ms{10};   // How often the cursor position is told, like the real window (it asks rarely)
 	std::atomic<bool> running{true};
 	std::thread thread;
 	void start(Manager &m) {
 		thread = std::thread([this, &m]() {
+			int last_x = -1, last_y = -1, last_w = -1, last_h = -1;
+			auto last_area = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+			auto last_pointer = last_area;
 			while(running) {
 				if(m.is_mouse_mode_active()) {
-					m.set_mouse_area(x, y, w, h, 1920, 1080);
-					m.set_mouse_actual_position(fake_mouse.pointer_x, fake_mouse.pointer_y);
+					const auto now = std::chrono::steady_clock::now();
+					const bool changed = (x != last_x) || (y != last_y) || (w != last_w) || (h != last_h);
+					if(changed || (now - last_area) >= std::chrono::milliseconds(1000)) {
+						m.set_mouse_area(x, y, w, h, 1920, 1080);
+						last_x = x; last_y = y; last_w = w; last_h = h; last_area = now;
+					}
+					if((now - last_pointer) >= std::chrono::milliseconds(pointer_period_ms.load())) {
+						m.set_mouse_actual_position(fake_mouse.pointer_x, fake_mouse.pointer_y);
+						last_pointer = now;
+					}
 				}
-				sleep_ms(10);
+				sleep_ms(5);
 			}
 		});
 	}
@@ -1070,12 +1085,12 @@ static void test_virtual_mouse() {
 
 	// Moved by something else (a real mouse) inside the screen: the cursor continues from there
 	fake_mouse.pointer_x = 700; fake_mouse.pointer_y = 500;
-	sleep_ms(600);
+	sleep_ms(900);
 	pad_rx = -1.0f; sleep_ms(150); pad_rx = 0.0f; sleep_ms(100);
 	CHECK(fake_mouse.pointer_x.load() < 700 && fake_mouse.pointer_x.load() > 560);
 	// Moved outside of the screen: back to the top left corner
 	fake_mouse.pointer_x = 5; fake_mouse.pointer_y = 5;
-	sleep_ms(700);
+	sleep_ms(1000);
 	CHECK_EQ(fake_mouse.pointer_x.load(), 500);
 	CHECK_EQ(fake_mouse.pointer_y.load(), 300);
 
@@ -1185,6 +1200,104 @@ static void test_virtual_mouse() {
 	close(rx);
 }
 
+static void test_mouse_query_scheduler() {
+	using clock = std::chrono::steady_clock;
+	MouseQueryScheduler sch;
+	auto t = clock::now();
+	CHECK(sch.due(t, false, false));                 // First time: needed
+	sch.queried(t);
+	CHECK(!sch.due(t + std::chrono::milliseconds(16), false, false));   // Not at every poll
+	CHECK(!sch.due(t + std::chrono::milliseconds(500), false, false));
+	CHECK(sch.due(t + std::chrono::milliseconds(1100), false, false));  // Idle: now and then
+	sch.queried(t + std::chrono::milliseconds(1100));
+	t = t + std::chrono::milliseconds(1100);
+	CHECK(sch.due(t + std::chrono::milliseconds(20), true, false));     // The screen moved or changed size
+	sch.queried(t + std::chrono::milliseconds(20));
+	t = t + std::chrono::milliseconds(20);
+	CHECK(sch.due(t + std::chrono::milliseconds(20), false, true));     // The stick starts moving the cursor
+	sch.queried(t + std::chrono::milliseconds(20));
+	t = t + std::chrono::milliseconds(20);
+	for(int i = 1; i <= 100; i++)                                        // ... then nothing for a long while
+		CHECK(!sch.due(t + std::chrono::milliseconds(20 * i), false, true));
+	CHECK(sch.due(t + std::chrono::milliseconds(3100), false, true));   // Only to keep the area fresh
+	sch.queried(t + std::chrono::milliseconds(3100));
+	t = t + std::chrono::milliseconds(3100);
+	CHECK(!sch.due(t + std::chrono::milliseconds(100), false, false));  // Stick released: back to the idle rhythm
+	sch.reset();
+	CHECK(sch.due(t + std::chrono::milliseconds(110), false, false));   // After the mouse was off: everything again
+}
+
+// The window only reads the cursor position a few times per second. While the stick moves the cursor, that reading is
+// always behind and must not be taken for "something else moved the cursor". Also: the position events sent to the
+// system are limited (every one makes the system redraw the cursor), and none are sent at rest.
+static void test_mouse_with_rare_cursor_readings() {
+	static std::atomic<bool> pad_r3{false};
+	static std::atomic<float> pad_rx{0.0f};
+	pad_r3 = false; pad_rx = 0.0f;
+	fake_mouse.opened = false; fake_mouse.absolute_moves = 0; fake_mouse.fail_open = false;
+	fake_mouse.pointer_x = 0; fake_mouse.pointer_y = 0;
+	Manager m;
+	m.set_mouse_backend(new FakeMouse());
+	m.set_motion_source([]() {
+		MotionSnapshot s; s.pad_valid = true; s.pad_vendor = 0x057E; s.pad_product = 0x2009;
+		s.pad_active[SLOT_R3] = pad_r3; s.pad_rx = pad_rx; return s;
+	}, []() {});
+	Config cfg; cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100; cfg.motion_enabled = false;
+	cfg.mouse_toggle_seconds = 0.5f; cfg.virtual_mouse_speed = 0.5f; // 160 pixels per second: slow, easy to follow
+	m.set_config(cfg); m.start();
+	FakeWindow window; window.pointer_period_ms = 250; window.start(m);
+	std::string text; int kind;
+	pad_r3 = true;
+	CHECK(wait_for_notification(m, text, kind, 3000));
+	pad_r3 = false; sleep_ms(600);
+	CHECK(m.is_mouse_mode_active());
+	uint32_t queries, events; double avg, mx;
+	m.consume_mouse_stats(queries, avg, mx, events); // Start counting from here
+	pad_rx = 1.0f;
+	// The cursor only ever goes forward, and keeps going: no snapping back to what was read earlier
+	int previous = fake_mouse.pointer_x, worst_step_back = 0;
+	for(int i = 0; i < 100; i++) {
+		sleep_ms(10);
+		const int now_x = fake_mouse.pointer_x;
+		worst_step_back = std::max(worst_step_back, previous - now_x);
+		previous = now_x;
+	}
+	pad_rx = 0.0f;
+	CHECK_EQ(worst_step_back, 0);
+	CHECK(fake_mouse.pointer_x.load() > 100 + 100);       // ~160 pixels in 1 s at this speed
+	CHECK(m.consume_mouse_stats(queries, avg, mx, events));
+	// 60 position events per second at most (the default), whatever the speed of the sender loop
+	CHECK(events <= 75);
+	CHECK(events >= 20);
+	// Lower limit asked for in the settings
+	cfg.virtual_mouse_update_hz = 20; m.set_config(cfg); sleep_ms(100);
+	m.consume_mouse_stats(queries, avg, mx, events);
+	pad_rx = -1.0f; sleep_ms(1000); pad_rx = 0.0f; sleep_ms(50);
+	m.consume_mouse_stats(queries, avg, mx, events);
+	CHECK(events <= 26); CHECK(events >= 8);
+	cfg.virtual_mouse_update_hz = 60; m.set_config(cfg);
+	pad_rx = 1.0f; sleep_ms(600); pad_rx = 0.0f; sleep_ms(100); // Back where the rest of the test expects the cursor
+	// Everything it should still do: a real mouse moving the cursor away is noticed even with rare readings
+	sleep_ms(300);
+	fake_mouse.pointer_x = 5; fake_mouse.pointer_y = 5;
+	sleep_ms(1200);
+	CHECK_EQ(fake_mouse.pointer_x.load(), 100);
+	CHECK_EQ(fake_mouse.pointer_y.load(), 200);
+	// At rest, no events at all
+	m.consume_mouse_stats(queries, avg, mx, events);
+	sleep_ms(1000);
+	m.consume_mouse_stats(queries, avg, mx, events);
+	CHECK_EQ(events, 0);
+	CHECK(!m.is_mouse_stick_active(300));
+	pad_rx = 1.0f; sleep_ms(100);
+	CHECK(m.is_mouse_stick_active(300));
+	pad_rx = 0.0f;
+	m.report_mouse_gui_cost(1500.0);
+	CHECK(m.consume_mouse_stats(queries, avg, mx, events));
+	CHECK_EQ(queries, 1); CHECK(std::fabs(avg - 1500.0) < 0.5);
+	window.stop(); m.stop();
+}
+
 int main() {
 	test_default_frame(); test_a_clears_bit0(); test_ab_swap(); test_xy_swap(); test_ir_buttons();
 	test_touch_encoding(); test_circle_pad_full_right(); test_cpp_ir();
@@ -1195,6 +1308,7 @@ int main() {
 	test_axis_map_parse(); test_motion_encoding(); test_motion_config(); test_manager_rate(); test_manager_motion_packets(); test_manager_input_wakes_sender(); test_sdl_pad_buttons();
 	test_vid_pid(); test_profile_parse_and_apply(); test_profile_file_stub_and_reload(); test_manager_profiles();
 	test_joycon_pair_and_config_keys(); test_motion_sensors_can_be_turned_off(); test_only_the_controller_in_use(); test_joycon_pair_is_one_controller(); test_virtual_mouse();
+	test_mouse_query_scheduler(); test_mouse_with_rare_cursor_readings();
 	if(failures == 0) printf("ALL TESTS PASSED\n");
 	else printf("%d FAILURE(S)\n", failures);
 	return failures ? 1 : 0;
