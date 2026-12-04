@@ -1295,6 +1295,15 @@ void Manager::set_mouse_area(int x, int y, int width, int height, int desktop_wi
 	this->mouse_area.time = std::chrono::steady_clock::now();
 }
 
+void Manager::set_mouse_menu_open(const void *window, bool open) {
+	std::lock_guard<std::mutex> lock(this->mouse_mtx);
+	if(open)
+		this->mouse_unbounded_windows.insert(window);
+	else
+		this->mouse_unbounded_windows.erase(window);
+	this->mouse_unbounded_flag = !this->mouse_unbounded_windows.empty();
+}
+
 void Manager::set_mouse_actual_position(int x, int y) {
 	std::lock_guard<std::mutex> lock(this->mouse_mtx);
 	this->actual_pointer.valid = true;
@@ -1311,6 +1320,7 @@ static const double MOUSE_REST_BEFORE_CHECK = 0.3;      // The cursor must not h
 static const double MOUSE_SAMPLE_DELAY = 0.1;           // ... and the position must have been read this long after the last move
 static const double MOUSE_MISMATCH_SECONDS = 0.25;      // The cursor was somewhere else for this long: something else moved it
 static const int MOUSE_POSITION_TOLERANCE = 3;          // Pixels
+static const double MOUSE_UNBOUNDED_RESUME_TIMEOUT = 0.5; // After a menu closes: longest wait for a fresh cursor reading
 static const double MOUSE_FALLBACK_WIDTH = 320.0;       // Speed reference when the screen size is unknown (3DS bottom screen)
 
 void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
@@ -1444,8 +1454,10 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 		}
 	}
 
-	if(!st.active)
+	if(!st.active) {
+		st.was_unbounded = false;
 		return;
+	}
 
 	// ---- Virtual mouse is on ----
 	// The right stick is the mouse, not the C stick of the 3DS
@@ -1453,6 +1465,8 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 	raw.rx = 0.0f;
 	raw.ry = 0.0f;
 
+	// A menu is open in a window: the cursor must be able to go anywhere to reach all of it
+	const bool unbounded = !this->mouse_unbounded_windows.empty();
 	const bool area_ok = area_is_current();
 	const MouseArea &area = this->mouse_area;
 	const float magnitude = std::min(stick_length, 1.0f);
@@ -1468,7 +1482,37 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 	if(stick_length > 0.0f)
 		this->mouse_stick_active_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
 
-	if(area_ok) {
+	bool resume_waiting = false;
+	if(unbounded) {
+		st.was_unbounded = true;
+		st.unbounded_last_time = now;
+	}
+	else if(st.was_unbounded && area_ok) {
+		// The menu was just closed: the cursor continues from where it is now (put in the area), not from where it was
+		// before the menu was opened. The reading must be newer than the last unbounded move.
+		const bool fresh = this->actual_pointer.valid && (this->actual_pointer.time >= st.unbounded_last_time);
+		const bool timed_out = std::chrono::duration<double>(now - st.unbounded_last_time).count() >= MOUSE_UNBOUNDED_RESUME_TIMEOUT;
+		if(fresh) {
+			const int px = std::min(std::max(this->actual_pointer.x - area.x, 0), std::max(area.width - 1, 0));
+			const int py = std::min(std::max(this->actual_pointer.y - area.y, 0), std::max(area.height - 1, 0));
+			st.u = (area.width > 1) ? ((double)px / (area.width - 1)) : 0.0;
+			st.v = (area.height > 1) ? ((double)py / (area.height - 1)) : 0.0;
+			st.command_valid = false; // The cursor is put in the area right away
+			st.feedback_ok = false;
+			st.was_unbounded = false;
+		}
+		else if(timed_out)
+			st.was_unbounded = false; // No reading: back to the last known position in the area
+		else
+			resume_waiting = true; // The window is asked for the cursor position, it comes in a moment
+	}
+	else if(st.was_unbounded)
+		st.was_unbounded = false;
+
+	if(area_ok && (!unbounded) && resume_waiting) {
+		// Nothing moves for a moment (a few milliseconds) until the cursor is read
+	}
+	else if(area_ok && (!unbounded)) {
 		// The cursor can't leave the area: its position is kept in the area and the system cursor is put there
 		const bool area_changed = (!st.command_valid) || (st.command_area[0] != area.x) || (st.command_area[1] != area.y) ||
 			(st.command_area[2] != area.width) || (st.command_area[3] != area.height);
@@ -1504,11 +1548,13 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 			command_position(area_changed);
 	}
 	else {
-		// No window showing the bottom screen (or it doesn't say where it is): relative moves, not kept in an area
+		// No window showing the bottom screen (or it doesn't say where it is), or a menu is open: relative moves, not
+		// kept in an area. With a menu open the speed is the same as in the area (a width of the bottom screen).
 		st.command_valid = false;
 		st.feedback_ok = false;
-		st.remainder_x += move_x * MOUSE_FALLBACK_WIDTH;
-		st.remainder_y += move_y * MOUSE_FALLBACK_WIDTH;
+		const double speed_width = (unbounded && area.valid && (area.width > 0)) ? (double)area.width : MOUSE_FALLBACK_WIDTH;
+		st.remainder_x += move_x * speed_width;
+		st.remainder_y += move_y * speed_width;
 		const int dx = (int)st.remainder_x, dy = (int)st.remainder_y;
 		st.remainder_x -= dx;
 		st.remainder_y -= dy;

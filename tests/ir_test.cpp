@@ -1017,6 +1017,64 @@ static bool wait_for_notification(Manager &m, std::string &text, int &kind, int 
 	return false;
 }
 
+// A menu open in a window frees the virtual mouse from the bottom screen area; closing it puts the area back
+static void test_virtual_mouse_menu_unbounded() {
+	int rx = open_receiver(); CHECK(rx >= 0); if(rx < 0) return;
+	static std::atomic<bool> pad_r3{false};
+	static std::atomic<float> pad_rx{0.0f}, pad_ry{0.0f};
+	pad_r3 = false; pad_rx = 0.0f; pad_ry = 0.0f;
+	fake_mouse.opened = false; fake_mouse.total_dx = fake_mouse.total_dy = 0; fake_mouse.left_presses = fake_mouse.right_presses = 0;
+	fake_mouse.left = fake_mouse.right = false; fake_mouse.absolute_moves = 0; fake_mouse.fail_open = false;
+	fake_mouse.pointer_x = 0; fake_mouse.pointer_y = 0;
+	Manager m;
+	m.set_mouse_backend(new FakeMouse());
+	m.set_motion_source([]() {
+		MotionSnapshot s; s.pad_valid = true; s.pad_vendor = 0x057E; s.pad_product = 0x2009;
+		s.pad_active[SLOT_R3] = pad_r3; s.pad_rx = pad_rx; s.pad_ry = pad_ry;
+		s.gyro_valid = true; s.gyro = {1.0f, 0.0f, 0.0f};
+		return s;
+	}, []() {});
+	Config cfg; cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100; cfg.motion_enabled = true;
+	cfg.mouse_toggle_seconds = 0.5f; cfg.virtual_mouse_speed = 2.0f;
+	m.set_config(cfg); m.start();
+	FakeWindow window; window.start(m);       // Area: x 100..419, y 200..439
+	std::string text; int kind = 0;
+	pad_r3 = true;
+	CHECK(wait_for_notification(m, text, kind, 3000));
+	pad_r3 = false; sleep_ms(300);
+	CHECK(m.is_mouse_mode_active());
+
+	// Bounded: the cursor stops at the last row of the area
+	pad_ry = -1.0f; pad_rx = 1.0f; sleep_ms(1500);
+	CHECK(fake_mouse.pointer_y <= 439); CHECK(fake_mouse.pointer_x <= 419);
+	CHECK_EQ(fake_mouse.pointer_y.load(), 439); CHECK_EQ(fake_mouse.pointer_x.load(), 419);
+
+	// A menu is open: the cursor goes out of the area, on both axes
+	int menu_marker = 0;
+	m.set_mouse_menu_open(&menu_marker, true);
+	CHECK(m.is_mouse_unbounded());
+	sleep_ms(1000);
+	CHECK(fake_mouse.pointer_y > 439 + 50); CHECK(fake_mouse.pointer_x > 419 + 50);
+	pad_rx = 0.0f; pad_ry = 0.0f; sleep_ms(200);
+
+	// The menu is closed: the cursor is back in the area, at its nearest point (not at the old position)
+	m.set_mouse_menu_open(&menu_marker, false);
+	CHECK(!m.is_mouse_unbounded());
+	sleep_ms(600);
+	CHECK_EQ(fake_mouse.pointer_y.load(), 439); CHECK_EQ(fake_mouse.pointer_x.load(), 419);
+	pad_rx = -1.0f; sleep_ms(300); pad_rx = 0.0f; sleep_ms(100);
+	CHECK(fake_mouse.pointer_x < 419);                       // And it moves in the area again
+	CHECK(fake_mouse.pointer_x >= 100 && fake_mouse.pointer_y <= 439);
+	// Two windows with a menu: the cursor is bounded again only when both are closed
+	int other_marker = 0;
+	m.set_mouse_menu_open(&menu_marker, true); m.set_mouse_menu_open(&other_marker, true);
+	m.set_mouse_menu_open(&menu_marker, false);
+	CHECK(m.is_mouse_unbounded());
+	m.set_mouse_menu_open(&other_marker, false);
+	CHECK(!m.is_mouse_unbounded());
+	window.stop(); m.stop(); close(rx);
+}
+
 static void test_virtual_mouse() {
 	int rx = open_receiver(); CHECK(rx >= 0); if(rx < 0) return;
 	static std::atomic<bool> pad_l3{false}, pad_r3{false};
@@ -1314,7 +1372,7 @@ int main() {
 	test_manager_send_and_touch(); test_manager_reconnect(); test_manager_no_ip();
 	test_axis_map_parse(); test_motion_encoding(); test_motion_config(); test_manager_rate(); test_manager_motion_packets(); test_manager_input_wakes_sender(); test_sdl_pad_buttons();
 	test_vid_pid(); test_profile_parse_and_apply(); test_profile_file_stub_and_reload(); test_manager_profiles();
-	test_joycon_pair_and_config_keys(); test_motion_sensors_can_be_turned_off(); test_only_the_controller_in_use(); test_joycon_pair_is_one_controller(); test_virtual_mouse();
+	test_joycon_pair_and_config_keys(); test_motion_sensors_can_be_turned_off(); test_only_the_controller_in_use(); test_joycon_pair_is_one_controller(); test_virtual_mouse(); test_virtual_mouse_menu_unbounded();
 	test_mouse_query_scheduler(); test_mouse_with_rare_cursor_readings();
 	if(failures == 0) printf("ALL TESTS PASSED\n");
 	else printf("%d FAILURE(S)\n", failures);

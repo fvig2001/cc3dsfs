@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -382,6 +383,11 @@ public:
 	// the desktop (pixels), how big the desktop is, and where the system cursor is. The cursor is kept inside the area.
 	void set_mouse_area(int x, int y, int width, int height, int desktop_width, int desktop_height);
 	void set_mouse_actual_position(int x, int y);
+	// A window tells that a menu is open (true) or closed (false). While any window has a menu open, the virtual mouse
+	// cursor is not kept inside the bottom screen area, so the whole menu can be reached. Once all menus are closed,
+	// the area applies again. A window which is closing must call it with false.
+	void set_mouse_menu_open(const void *window, bool open);
+	bool is_mouse_unbounded() const { return this->mouse_unbounded_flag.load(); }
 	// The motion data was turned off with L3 (see Config::virtual_mouse)
 	bool is_motion_turned_off() const;
 	// File with the controller profiles (empty = no profiles). Set before start().
@@ -462,6 +468,10 @@ private:
 		double mismatch_seconds = 0.0;
 		std::chrono::steady_clock::time_point last_sample_checked{}; // Cursor reading already compared
 		std::chrono::steady_clock::time_point last_update{};
+		// While a menu is open the cursor is not kept in the area. When the menu closes, the cursor position is read
+		// again from the system, so the bounded cursor continues from where the unbounded one was left.
+		bool was_unbounded = false;
+		std::chrono::steady_clock::time_point unbounded_last_time{};
 	};
 	MouseState mouse_state;
 	mutable std::mutex mouse_mtx;
@@ -480,6 +490,8 @@ private:
 		int x = 0, y = 0;
 		std::chrono::steady_clock::time_point time{};
 	} actual_pointer;
+	std::set<const void*> mouse_unbounded_windows; // Windows with a menu open (protected by mouse_mtx)
+	std::atomic<bool> mouse_unbounded_flag{false};  // True while mouse_unbounded_windows is not empty
 	std::atomic<bool> motion_user_off{false};
 	std::atomic<bool> mouse_mode_flag{false};
 	std::atomic<int64_t> mouse_stick_active_ms{-100000}; // steady clock (ms) of the last time the stick moved the cursor

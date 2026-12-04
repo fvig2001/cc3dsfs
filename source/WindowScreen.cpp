@@ -172,6 +172,8 @@ WindowScreen::WindowScreen(ScreenType stype, CaptureStatus* capture_status, Disp
 }
 
 WindowScreen::~WindowScreen() {
+	if(this->ir_menu_reported && this->shared_data && this->shared_data->ir_manager)
+		this->shared_data->ir_manager->set_mouse_menu_open(this, false);
 	this->possible_files.clear();
 	this->possible_resolutions.clear();
 	delete this->saved_buf;
@@ -2030,6 +2032,9 @@ bool WindowScreen::ir_bottom_screen_local_area(int &x, int &y, int &width, int &
 	return true;
 }
 
+// Rows below the bottom screen where the virtual mouse cursor can still be put
+static const int MOUSE_EXTRA_BOTTOM_PIXELS = 1;
+
 void WindowScreen::ir_window_origin_on_desktop(int &x, int &y) {
 #if defined(__linux__) && defined(XLIB_BASED)
 	// SFML's window position is not consistently the client-area origin on X11: depending on the window manager, it
@@ -2052,6 +2057,18 @@ void WindowScreen::ir_window_origin_on_desktop(int &x, int &y) {
 	y = win_pos.y;
 }
 
+// Any menu open in this window frees the virtual mouse cursor from the bottom screen area, so all of the menu can be
+// reached with it. Only the changes are told: this is called at every poll.
+void WindowScreen::ir_publish_menu_state() {
+	if((this->shared_data == NULL) || (this->shared_data->ir_manager == NULL))
+		return;
+	const bool menu_open = this->m_win.isOpen() && (this->curr_menu != DEFAULT_MENU_TYPE);
+	if(menu_open == this->ir_menu_reported)
+		return;
+	this->shared_data->ir_manager->set_mouse_menu_open(this, menu_open);
+	this->ir_menu_reported = menu_open;
+}
+
 // Tells the virtual mouse where the bottom screen is and where the cursor is, so it can keep the cursor in the screen.
 // Called at every poll, but it only asks the window system (which waits for a reply and can stall drawing) when it is
 // needed: the screen moved or changed size, the right stick just started moving the cursor, or now and then.
@@ -2062,6 +2079,11 @@ void WindowScreen::ir_publish_mouse_state() {
 	if((this->m_stype == ScreenType::TOP) || this->display_data->last_connected_ds || (!this->m_win.isOpen()))
 		return;
 	ir::Manager *manager = this->shared_data->ir_manager;
+	// A menu was closed (in any window): the cursor position is asked right away, to continue from where it is
+	const bool unbounded = manager->is_mouse_unbounded();
+	if(this->ir_mouse_was_unbounded && (!unbounded))
+		this->ir_mouse_scheduler.reset();
+	this->ir_mouse_was_unbounded = unbounded;
 	if(!manager->is_mouse_mode_active()) {
 		// Next time it is switched on, everything is asked again
 		this->ir_mouse_scheduler.reset();
@@ -2086,7 +2108,9 @@ void WindowScreen::ir_publish_mouse_state() {
 		this->ir_mouse_desktop[1] = (int)desktop.size.y;
 		this->ir_mouse_desktop_time = now;
 	}
-	manager->set_mouse_area(origin_x + x, origin_y + y, width, height, this->ir_mouse_desktop[0], this->ir_mouse_desktop[1]);
+	// The area is one pixel taller than the screen (0,0 to 319,240 instead of 319,239): the cursor can be left in the
+	// row just under the bottom screen, where it is not over the picture
+	manager->set_mouse_area(origin_x + x, origin_y + y, width, height + MOUSE_EXTRA_BOTTOM_PIXELS, this->ir_mouse_desktop[0], this->ir_mouse_desktop[1]);
 	const sf::Vector2i pointer = sf::Mouse::getPosition();
 	manager->set_mouse_actual_position(pointer.x, pointer.y);
 	memcpy(this->ir_mouse_layout, layout, sizeof(layout));

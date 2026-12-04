@@ -184,6 +184,10 @@ private:
 	void ir_window_origin_on_desktop(int &x, int &y);
 	// While the virtual mouse is on: tells it where the bottom screen is and where the cursor is, so it stays in the screen
 	void ir_publish_mouse_state();
+	// Tells the virtual mouse when a menu is open in this window (the cursor is then free), and when it is closed again
+	void ir_publish_menu_state();
+	bool ir_menu_reported = false;
+	bool ir_mouse_was_unbounded = false;
 	void ir_release();
 	bool ir_mouse_press(sf::Mouse::Button button, sf::Vector2i position);
 	bool ir_mouse_release(sf::Mouse::Button button);

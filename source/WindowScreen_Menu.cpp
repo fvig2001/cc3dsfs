@@ -2930,6 +2930,7 @@ void WindowScreen::poll_window(bool do_everything) {
 			this->last_poll_time = curr_time;
 			if(this->shared_data->ir_manager != NULL) {
 				this->shared_data->ir_manager->update_joystick(ir::take_joystick_snapshot());
+				this->ir_publish_menu_state();
 				this->ir_publish_mouse_state();
 				// A menu may have been opened (keyboard/controller) while the pointer was held on the bottom screen
 				if((this->ir_mouse_down || this->ir_finger_redirected) && (!this->ir_active()))
