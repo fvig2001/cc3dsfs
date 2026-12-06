@@ -1,0 +1,96 @@
+#ifndef __BOTTOMMIRROR_HPP
+#define __BOTTOMMIRROR_HPP
+
+// Bottom screen mirror: sends the picture of the 3DS bottom screen that is being captured to a second 3DS (the
+// "3DS slave console") that runs the Input Redirection Client, so the person using that 3DS can see where to touch.
+//
+// The protocol is described in BottomMirrorProtocol.h (shared with the 3DS client):
+//  - the slave 3DS asks (UDP request to port 4952 of this PC) once a second whether the picture is being sent;
+//  - while it keeps asking, and its address is the one set as "slave 3DS IP", the picture is sent to it as
+//    320x240 RGB565 fragments every `mirror_interval_ms` milliseconds.
+// The bottom screen doesn't have to be visible in any window: the picture is taken from the captured frame.
+//
+// Like InputRedirection.hpp, this file doesn't depend on SFML so its logic can be unit tested alone.
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include "BottomMirrorProtocol.h"
+#include "InputRedirection.hpp"
+
+namespace ir {
+
+// ---- Pure functions (unit tested) ----
+
+enum class MirrorPixelFormat { RGB888, BGR888, RGB565, BGR565 };
+
+// Size of one row (in pixels) of the buffer a captured 3DS frame is stored in. It is the same computation the
+// windows use to put the frame in their textures.
+int mirror_frame_stride(bool is_3d, bool continuous_3d, int base_rotation);
+
+// Where the bottom screen starts inside the captured frame and how big it is there. For devices whose picture is
+// stored turned by 90 or 270 degrees x and y are swapped, as the windows do. bot_x/bot_y are the device's
+// bot_screen_x/bot_screen_y.
+void mirror_bottom_region(int base_rotation, int bot_x, int bot_y, int &region_x, int &region_y, int &region_width, int &region_height);
+
+// Turns the bottom screen of a captured frame into an upright 320x240 picture (row by row, top left first) of RGB565
+// values in out. base_rotation is the device's (0, 90, 180 or 270; the windows draw the frame turned by minus that).
+// frame_pixels is the number of pixels the frame buffer holds. Returns false if the region doesn't fit in it.
+bool mirror_extract_bottom_screen(const uint8_t *frame, size_t frame_pixels, MirrorPixelFormat format, int stride, int region_x, int region_y, int base_rotation, uint16_t out[BMP_WIDTH * BMP_HEIGHT]);
+
+enum class MirrorStatus {
+	DISABLED,       // Turned off in the settings
+	NO_HOST_SET,    // Enabled, but no slave 3DS address set
+	WAITING,        // Enabled: waiting for the slave 3DS to ask for the picture
+	SENDING,        // The slave 3DS is connected and the picture is being sent
+	NO_VIDEO,       // The slave 3DS is connected, but there is no 3DS video to send
+	PORT_IN_USE     // The UDP port couldn't be opened
+};
+
+// Owns the thread that talks to the slave 3DS. Settings come from the Input Redirection config (mirror_enabled,
+// mirror_ip, mirror_interval_ms).
+class BottomMirror {
+public:
+	BottomMirror();
+	~BottomMirror();
+	// The manager is only used to read the config; it has to outlive this object.
+	void start(Manager *manager);
+	void stop();
+
+	// Called by the thread that converts the captured frames. When it returns true, a picture is needed: build it
+	// (mirror_extract_bottom_screen) from the frame at hand and pass it to submit_frame(). A cheap atomic read.
+	bool wants_frame() const { return this->frame_wanted.load(); }
+	// pixels: 320x240 RGB565 values, upright, row by row. Ownership stays with the caller.
+	void submit_frame(const uint16_t *pixels);
+
+	MirrorStatus get_status() const;
+	// Returns true (once) if the status changed since the last call, and fills in the new text.
+	bool consume_status_change(MirrorStatus &new_status, std::string &text);
+	static std::string status_text(MirrorStatus status, const std::string &ip);
+
+private:
+	void thread_main();
+
+	Manager *manager = nullptr;
+	std::thread worker;
+	std::atomic<bool> running{false};
+	std::atomic<bool> frame_wanted{false};
+
+	mutable std::mutex mtx;
+	// Written by submit_frame, read by the thread. frame_bytes is the picture as little endian bytes.
+	uint8_t frame_bytes[BMP_FRAME_BYTES];
+	bool frame_ready = false;
+	MirrorStatus status = MirrorStatus::DISABLED;
+	MirrorStatus last_reported_status = MirrorStatus::DISABLED;
+	std::string status_ip;
+};
+
+}
+
+#endif
