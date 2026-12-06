@@ -187,6 +187,7 @@ private:
 	// Tells the virtual mouse when a menu is open in this window (the cursor is then free), and when it is closed again
 	void ir_publish_menu_state();
 	bool ir_menu_reported = false;
+	std::chrono::steady_clock::time_point ir_menu_reported_time{};
 	bool ir_mouse_was_unbounded = false;
 	void ir_release();
 	bool ir_mouse_press(sf::Mouse::Button button, sf::Vector2i position);
@@ -202,6 +203,8 @@ private:
 	const float touch_long_press_timer = 1.5f;
 	const float mouse_timeout = 5.0f;
 	const float v_sync_timeout = 5.0f;
+	bool v_sync_state_initialized = false;
+	bool last_v_sync_enabled = false;
 	const float bad_resolution_timeout = 10.0f;
 	const float menu_change_timeout = 0.3f;
 	const float input_data_format_change_timeout = 1.0f;

@@ -567,6 +567,7 @@ void WindowScreen::window_factory(bool is_main_thread) {
 		if((this->loaded_info.initial_pos_x != DEFAULT_NO_POS_WINDOW_VALUE) && (this->loaded_info.initial_pos_y != DEFAULT_NO_POS_WINDOW_VALUE) && (!this->loaded_info.is_fullscreen))
 			this->m_win.setPosition(prev_pos);
 		this->last_window_creation_time = std::chrono::high_resolution_clock::now();
+		this->v_sync_state_initialized = false;
 		this->update_screen_settings();
 		this->draw_lock->unlock();
 		this->loaded_operations.call_create = false;
@@ -624,8 +625,8 @@ bool WindowScreen::single_update_texture(unsigned int m_texture, InputVideoDataT
 	if(!(this->saved_buf && m_texture))
 		return false;
 
-	this->opengl_error_check("Previous OpenGL Error");
-	// Copy pixels from the given array to the texture
+	// Copy pixels from the given array to the texture. Avoid glGetError() here:
+	// querying GL state before every upload adds driver overhead to the frame path.
 	glBindTexture(GL_TEXTURE_2D, m_texture);
 	GLenum format = GL_RGB;
 	GLenum type = GL_UNSIGNED_BYTE;
@@ -651,7 +652,6 @@ bool WindowScreen::single_update_texture(unsigned int m_texture, InputVideoDataT
 		}
 	}
 
-	this->opengl_error_check("BindTexture OpenGL Error");
 	glTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(this->curr_frame_texture_pos * MAX_IN_VIDEO_WIDTH), static_cast<GLint>(0), static_cast<GLsizei>(width), static_cast<GLsizei>(height), format, type, ((uint8_t*)this->saved_buf) + (pos_y_data * width * format_size));
 	GLenum glCheckInternalError = glGetError();
 	while (glCheckInternalError != GL_NO_ERROR) {
@@ -683,12 +683,12 @@ bool WindowScreen::single_update_texture(unsigned int m_texture, InputVideoDataT
 		}
 		glCheckInternalError = glGetError();
 	}
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	this->opengl_error_check("TexParameteri OpenGL Error");
-
-	// Force an OpenGL flush, so that the texture data will appear updated
-	// in all contexts immediately (solves problems in multi-threaded apps)
-	glFlush();
+	// SFML creates input textures with nearest-neighbour filtering by default,
+	// so setting GL_TEXTURE_MIN_FILTER on every frame is redundant.
+	//
+	// The upload and subsequent draw happen on the same active window context.
+	// OpenGL preserves command ordering within a context; a per-frame glFlush()
+	// is therefore unnecessary here.
 	return false;
 }
 
@@ -1142,10 +1142,13 @@ void WindowScreen::display_data_to_window(bool actually_draw, bool is_debug) {
 void WindowScreen::window_render_call() {
 	auto curr_time = std::chrono::high_resolution_clock::now();
 	const std::chrono::duration<double> diff = curr_time - this->last_window_creation_time;
-	if(diff.count() > this->v_sync_timeout)
-		this->m_win.setVerticalSyncEnabled(this->loaded_info.v_sync_enabled);
-	else
-		this->m_win.setVerticalSyncEnabled(false);
+	const bool should_enable_v_sync =
+		(diff.count() > this->v_sync_timeout) && this->loaded_info.v_sync_enabled;
+	if((!this->v_sync_state_initialized) || (this->last_v_sync_enabled != should_enable_v_sync)) {
+		this->m_win.setVerticalSyncEnabled(should_enable_v_sync);
+		this->last_v_sync_enabled = should_enable_v_sync;
+		this->v_sync_state_initialized = true;
+	}
 	this->pre_texture_conversion_processing();
 
 	this->display_data_to_window(true);
@@ -2058,15 +2061,20 @@ void WindowScreen::ir_window_origin_on_desktop(int &x, int &y) {
 }
 
 // Any menu open in this window frees the virtual mouse cursor from the bottom screen area, so all of the menu can be
-// reached with it. Only the changes are told: this is called at every poll.
+// reached with it. A closed menu is told once; an open one is told again now and then, because the virtual mouse
+// forgets it otherwise (if this window is closed or recreated, nobody could tell that the menu is gone).
 void WindowScreen::ir_publish_menu_state() {
 	if((this->shared_data == NULL) || (this->shared_data->ir_manager == NULL))
 		return;
 	const bool menu_open = this->m_win.isOpen() && (this->curr_menu != DEFAULT_MENU_TYPE);
-	if(menu_open == this->ir_menu_reported)
+	const auto now = std::chrono::steady_clock::now();
+	if(menu_open && this->ir_menu_reported && (std::chrono::duration<double>(now - this->ir_menu_reported_time).count() < 0.1))
+		return;
+	if((!menu_open) && (!this->ir_menu_reported))
 		return;
 	this->shared_data->ir_manager->set_mouse_menu_open(this, menu_open);
 	this->ir_menu_reported = menu_open;
+	this->ir_menu_reported_time = now;
 }
 
 // Tells the virtual mouse where the bottom screen is and where the cursor is, so it can keep the cursor in the screen.

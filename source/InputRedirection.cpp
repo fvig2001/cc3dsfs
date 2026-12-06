@@ -1310,7 +1310,7 @@ void Manager::set_mouse_area(int x, int y, int width, int height, int desktop_wi
 void Manager::set_mouse_menu_open(const void *window, bool open) {
 	std::lock_guard<std::mutex> lock(this->mouse_mtx);
 	if(open)
-		this->mouse_unbounded_windows.insert(window);
+		this->mouse_unbounded_windows[window] = std::chrono::steady_clock::now();
 	else
 		this->mouse_unbounded_windows.erase(window);
 	this->mouse_unbounded_flag = !this->mouse_unbounded_windows.empty();
@@ -1332,6 +1332,7 @@ static const double MOUSE_REST_BEFORE_CHECK = 0.3;      // The cursor must not h
 static const double MOUSE_SAMPLE_DELAY = 0.1;           // ... and the position must have been read this long after the last move
 static const double MOUSE_MISMATCH_SECONDS = 0.25;      // The cursor was somewhere else for this long: something else moved it
 static const int MOUSE_POSITION_TOLERANCE = 3;          // Pixels
+static const double MOUSE_MENU_LEASE_SECONDS = 0.5;         // A menu not renewed by its window for this long counts as closed
 static const double MOUSE_UNBOUNDED_RESUME_TIMEOUT = 0.5; // After a menu closes: longest wait for a fresh cursor reading
 static const double MOUSE_FALLBACK_WIDTH = 320.0;       // Speed reference when the screen size is unknown (3DS bottom screen)
 
@@ -1342,6 +1343,15 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 	double dt = (st.last_update == std::chrono::steady_clock::time_point{}) ? 0.0 : std::chrono::duration<double>(now - st.last_update).count();
 	st.last_update = now;
 	dt = std::min(dt, MOUSE_MAX_STEP_SECONDS);
+
+	// Menus whose window stopped saying they are open (it was closed or recreated) are closed
+	for(auto it = this->mouse_unbounded_windows.begin(); it != this->mouse_unbounded_windows.end();) {
+		if(std::chrono::duration<double>(now - it->second).count() > MOUSE_MENU_LEASE_SECONDS)
+			it = this->mouse_unbounded_windows.erase(it);
+		else
+			++it;
+	}
+	this->mouse_unbounded_flag = !this->mouse_unbounded_windows.empty();
 
 	const bool l3 = raw.active[SLOT_L3];
 	const bool r3 = raw.active[SLOT_R3];

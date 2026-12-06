@@ -1051,9 +1051,11 @@ static void test_virtual_mouse_menu_unbounded() {
 
 	// A menu is open: the cursor goes out of the area, on both axes
 	int menu_marker = 0;
+	auto hold_menu = [&](int milliseconds) { for(int t = 0; t < milliseconds; t += 20) { m.set_mouse_menu_open(&menu_marker, true); sleep_ms(20); } };
 	m.set_mouse_menu_open(&menu_marker, true);
+	sleep_ms(30);
 	CHECK(m.is_mouse_unbounded());
-	sleep_ms(1000);
+	hold_menu(1000);
 	CHECK(fake_mouse.pointer_y > 439 + 50); CHECK(fake_mouse.pointer_x > 419 + 50);
 	pad_rx = 0.0f; pad_ry = 0.0f; sleep_ms(200);
 
@@ -1069,9 +1071,20 @@ static void test_virtual_mouse_menu_unbounded() {
 	int other_marker = 0;
 	m.set_mouse_menu_open(&menu_marker, true); m.set_mouse_menu_open(&other_marker, true);
 	m.set_mouse_menu_open(&menu_marker, false);
+	sleep_ms(30);
 	CHECK(m.is_mouse_unbounded());
 	m.set_mouse_menu_open(&other_marker, false);
+	sleep_ms(30);
 	CHECK(!m.is_mouse_unbounded());
+	// A window which was closed with its menu open never says it is closed: the area comes back by itself
+	pad_rx = 0.0f; pad_ry = 0.0f;
+	m.set_mouse_menu_open(&other_marker, true);
+	sleep_ms(30);
+	CHECK(m.is_mouse_unbounded());
+	sleep_ms(900);
+	CHECK(!m.is_mouse_unbounded());
+	pad_ry = -1.0f; pad_rx = 1.0f; sleep_ms(1500);
+	CHECK(fake_mouse.pointer_y <= 439); CHECK(fake_mouse.pointer_x <= 419);
 	window.stop(); m.stop(); close(rx);
 }
 
