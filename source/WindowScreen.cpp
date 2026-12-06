@@ -6,6 +6,7 @@
 #include <X11/Xlib.h>
 #endif
 #include <cstring>
+#include <cstdio>
 #include <cmath>
 #include "font_ttf.h"
 #include "font_mono_ttf.h"
@@ -1081,20 +1082,27 @@ void WindowScreen::display_data_to_window(bool actually_draw, bool is_debug) {
 	sf::RectangleShape in_rect_top = this->m_in_rect_top;
 	sf::RectangleShape in_rect_top_right = this->m_in_rect_top_right;
 	sf::RectangleShape in_rect_bot = this->m_in_rect_bot;
+	auto perf_stage_start = std::chrono::steady_clock::now();
 	this->m_out_rect_top.to_process_tex = &this->m_out_rect_top.out_tex;
 	this->m_out_rect_top.to_backup_tex = &this->m_out_rect_top.backup_tex;
 	this->post_texture_conversion_processing(out_rect_top, this->m_out_rect_top.to_process_tex, this->m_out_rect_top.to_backup_tex, in_rect_top, actually_draw, true, is_debug);
+	this->render_perf.top_process_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perf_stage_start).count();
+	perf_stage_start = std::chrono::steady_clock::now();
 	this->m_out_rect_bot.to_process_tex = &this->m_out_rect_bot.out_tex;
 	this->m_out_rect_bot.to_backup_tex = &this->m_out_rect_bot.backup_tex;
 	this->post_texture_conversion_processing(out_rect_bot, this->m_out_rect_bot.to_process_tex, this->m_out_rect_bot.to_backup_tex, in_rect_bot, actually_draw, false, is_debug);
+	this->render_perf.bottom_process_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perf_stage_start).count();
 	bool has_to_do_top_right_screen = get_3d_enabled(this->capture_status) && (this->m_stype != ScreenType::BOTTOM) && is_size_valid(out_rect_top.getSize());
 	if(has_to_do_top_right_screen) {
 		out_rect_top_right.setTextureRect(out_rect_top.getTextureRect());
 		this->m_out_rect_top_right.to_process_tex = &this->m_out_rect_top_right.out_tex;
 		this->m_out_rect_top_right.to_backup_tex = &this->m_out_rect_top_right.backup_tex;
+		perf_stage_start = std::chrono::steady_clock::now();
 		this->post_texture_conversion_processing(out_rect_top_right, this->m_out_rect_top_right.to_process_tex, this->m_out_rect_top_right.to_backup_tex, in_rect_top_right, actually_draw, true, is_debug);
+		this->render_perf.top_right_process_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perf_stage_start).count();
 	}
 
+	perf_stage_start = std::chrono::steady_clock::now();
 	if(is_debug)
 		this->m_win.clear(sf::Color::Green);
 	else
@@ -1135,7 +1143,10 @@ void WindowScreen::display_data_to_window(bool actually_draw, bool is_debug) {
 	}
 	this->execute_menu_draws();
 	this->notification->draw(this->m_win);
+	this->render_perf.compose_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perf_stage_start).count();
+	perf_stage_start = std::chrono::steady_clock::now();
 	this->m_win.display();
+	this->render_perf.present_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perf_stage_start).count();
 	this->draw_lock->unlock();
 }
 
@@ -1149,9 +1160,32 @@ void WindowScreen::window_render_call() {
 		this->last_v_sync_enabled = should_enable_v_sync;
 		this->v_sync_state_initialized = true;
 	}
+	auto perf_frame_start = std::chrono::steady_clock::now();
+	auto perf_stage_start = perf_frame_start;
 	this->pre_texture_conversion_processing();
+	this->render_perf.input_upload_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perf_stage_start).count();
 
 	this->display_data_to_window(true);
+	this->render_perf.total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - perf_frame_start).count();
+	this->render_perf.frames++;
+	const auto perf_now = std::chrono::steady_clock::now();
+	const double perf_elapsed = std::chrono::duration<double>(perf_now - this->render_perf.report_start).count();
+	if(perf_elapsed >= 2.0) {
+		const double count = static_cast<double>(this->render_perf.frames);
+		const sf::Vector2u size = this->m_win.getSize();
+		std::fprintf(stderr,
+			"[cc3dsfs perf] %s %ux%u: %.1f fps | avg ms/frame: upload %.2f, top %.2f, bottom %.2f, top-right %.2f, compose %.2f, present %.2f, total %.2f\n",
+			(this->m_stype == ScreenType::JOINT) ? "joint" : ((this->m_stype == ScreenType::TOP) ? "top" : "bottom"),
+			size.x, size.y, count / perf_elapsed,
+			this->render_perf.input_upload_ms / count,
+			this->render_perf.top_process_ms / count,
+			this->render_perf.bottom_process_ms / count,
+			this->render_perf.top_right_process_ms / count,
+			this->render_perf.compose_ms / count,
+			this->render_perf.present_ms / count,
+			this->render_perf.total_ms / count);
+		this->render_perf = RenderPerfStats{};
+	}
 
 	if(this->loaded_info.bfi) {
 		if(this->frame_time > 0.0) {

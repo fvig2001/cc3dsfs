@@ -205,6 +205,18 @@ private:
 	const float v_sync_timeout = 5.0f;
 	bool v_sync_state_initialized = false;
 	bool last_v_sync_enabled = false;
+	// Lightweight rendering diagnostics. Times are CPU-side submission/wait times, not GPU execution times.
+	struct RenderPerfStats {
+		std::chrono::steady_clock::time_point report_start = std::chrono::steady_clock::now();
+		uint64_t frames = 0;
+		double input_upload_ms = 0.0;
+		double top_process_ms = 0.0;
+		double bottom_process_ms = 0.0;
+		double top_right_process_ms = 0.0;
+		double compose_ms = 0.0;
+		double present_ms = 0.0;
+		double total_ms = 0.0;
+	} render_perf;
 	const float bad_resolution_timeout = 10.0f;
 	const float menu_change_timeout = 0.3f;
 	const float input_data_format_change_timeout = 1.0f;
