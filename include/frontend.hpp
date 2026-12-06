@@ -226,6 +226,7 @@ private:
 	ExtraSettingsMenu *extra_menu;
 	InputRedirectionMenu *input_redirection_menu;
 	InputRedirectionIPMenu *input_redirection_ip_menu;
+	bool ir_ip_menu_for_mirror = false; // The IP editor is changing the slave 3DS address instead of the target one
 	StatusMenu *status_menu;
 	LicenseMenu *license_menu;
 	ShortcutMenu *shortcut_menu;
@@ -462,6 +463,8 @@ private:
 	void setup_input_redirection_menu(bool reset_data = true);
 	void setup_input_redirection_ip_menu(bool reset_data = true);
 	void input_redirection_enabled_change();
+	void input_redirection_mirror_enabled_change();
+	void input_redirection_mirror_interval_change(int direction);
 	void input_redirection_mouse_speed_change(int direction);
 	void input_redirection_mouse_right_click_change();
 	void input_redirection_ip_octet_change(int octet, int delta);

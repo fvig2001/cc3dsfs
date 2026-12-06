@@ -17,14 +17,18 @@ enum InputRedirectionMenuOutAction{
 	IR_MENU_MOUSE_SPEED_DEC,
 	IR_MENU_MOUSE_SPEED_INC,
 	IR_MENU_MOUSE_RIGHT_CLICK,
+	IR_MENU_MIRROR_TOGGLE,
+	IR_MENU_MIRROR_IP,
+	IR_MENU_MIRROR_INTERVAL_DEC,
+	IR_MENU_MIRROR_INTERVAL_INC,
 };
 
-// Main Input Redirection menu: turn it on/off and open the IP address editor.
+// Main Input Redirection menu: turn it on/off, open the IP address editor and the bottom screen mirror settings.
 class InputRedirectionMenu : public OptionSelectionMenu {
 public:
 	InputRedirectionMenu(TextRectanglePool* text_pool);
 	~InputRedirectionMenu();
-	void prepare(float scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click);
+	void prepare(float scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, bool mirror_enabled, const std::string &mirror_ip, int mirror_interval_ms);
 	void insert_data();
 	InputRedirectionMenuOutAction selected_index = InputRedirectionMenuOutAction::IR_MENU_NO_ACTION;
 	void reset_output_option();

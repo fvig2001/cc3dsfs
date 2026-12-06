@@ -1208,6 +1208,7 @@ void WindowScreen::setup_input_redirection_ip_menu(bool reset_data) {
 		return;
 	if(this->curr_menu != INPUT_REDIRECTION_IP_MENU_TYPE) {
 		this->switch_to_menu(INPUT_REDIRECTION_IP_MENU_TYPE, this->input_redirection_ip_menu, reset_data);
+		this->input_redirection_ip_menu->set_title(this->ir_ip_menu_for_mirror ? "3DS Slave IP Address" : "3DS IP Address");
 		this->input_redirection_ip_menu->insert_data();
 	}
 }
@@ -1258,7 +1259,43 @@ void WindowScreen::input_redirection_ip_octet_change(int octet, int delta) {
 	if(this->shared_data->ir_manager == NULL)
 		return;
 	ir::Config config = this->shared_data->ir_manager->get_config();
-	config.ip = ir::adjust_ipv4_octet(config.ip, octet, delta);
+	if(this->ir_ip_menu_for_mirror)
+		config.mirror_ip = ir::adjust_ipv4_octet(config.mirror_ip, octet, delta);
+	else
+		config.ip = ir::adjust_ipv4_octet(config.ip, octet, delta);
+	this->input_redirection_apply(config);
+}
+
+void WindowScreen::input_redirection_mirror_enabled_change() {
+	if(this->shared_data->ir_manager == NULL)
+		return;
+	ir::Config config = this->shared_data->ir_manager->get_config();
+	config.mirror_enabled = !config.mirror_enabled;
+	this->input_redirection_apply(config);
+}
+
+// Fine steps for short intervals, big ones for long intervals (the range is 1 to 5000 ms). The step is chosen from the
+// lower end of the move, so going up and then down again passes through the same values.
+static int next_mirror_interval(int interval, int direction) {
+	const int base = (direction > 0) ? interval : (interval - 1);
+	int step = 250;
+	if(base < 20)
+		step = 1;
+	else if(base < 100)
+		step = 5;
+	else if(base < 500)
+		step = 25;
+	else if(base < 2000)
+		step = 100;
+	const int value = interval + (step * direction);
+	return std::min(std::max(value, ir::MIN_MIRROR_INTERVAL_MS), ir::MAX_MIRROR_INTERVAL_MS);
+}
+
+void WindowScreen::input_redirection_mirror_interval_change(int direction) {
+	if(this->shared_data->ir_manager == NULL)
+		return;
+	ir::Config config = this->shared_data->ir_manager->get_config();
+	config.mirror_interval_ms = next_mirror_interval(config.mirror_interval_ms, direction);
 	this->input_redirection_apply(config);
 }
 
@@ -2254,8 +2291,23 @@ void WindowScreen::poll(bool do_everything) {
 						this->input_redirection_enabled_change();
 						break;
 					case IR_MENU_IP_ADDRESS:
+						this->ir_ip_menu_for_mirror = false;
 						this->setup_input_redirection_ip_menu();
 						done = true;
+						break;
+					case IR_MENU_MIRROR_TOGGLE:
+						this->input_redirection_mirror_enabled_change();
+						break;
+					case IR_MENU_MIRROR_IP:
+						this->ir_ip_menu_for_mirror = true;
+						this->setup_input_redirection_ip_menu();
+						done = true;
+						break;
+					case IR_MENU_MIRROR_INTERVAL_DEC:
+						this->input_redirection_mirror_interval_change(-1);
+						break;
+					case IR_MENU_MIRROR_INTERVAL_INC:
+						this->input_redirection_mirror_interval_change(1);
 						break;
 					case IR_MENU_MOUSE_SPEED_DEC:
 						this->input_redirection_mouse_speed_change(-1);
@@ -3122,13 +3174,13 @@ void WindowScreen::prepare_menu_draws(int view_size_x, int view_size_y) {
 		case INPUT_REDIRECTION_MENU_TYPE:
 			{
 				ir::Config ir_config = (this->shared_data->ir_manager != NULL) ? this->shared_data->ir_manager->get_config() : ir::Config();
-				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip, ir_config.virtual_mouse_speed, ir_config.virtual_mouse_right_click);
+				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip, ir_config.virtual_mouse_speed, ir_config.virtual_mouse_right_click, ir_config.mirror_enabled, ir_config.mirror_ip, ir_config.mirror_interval_ms);
 			}
 			break;
 		case INPUT_REDIRECTION_IP_MENU_TYPE:
 			{
 				ir::Config ir_config = (this->shared_data->ir_manager != NULL) ? this->shared_data->ir_manager->get_config() : ir::Config();
-				this->input_redirection_ip_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.ip);
+				this->input_redirection_ip_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, this->ir_ip_menu_for_mirror ? ir_config.mirror_ip : ir_config.ip);
 			}
 			break;
 		case SHORTCUTS_MENU_TYPE:

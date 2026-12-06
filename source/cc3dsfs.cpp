@@ -1,4 +1,5 @@
 #include "InputRedirection.hpp"
+#include "BottomMirror.hpp"
 #include "ControlServer.hpp"
 #include <SFML/Audio.hpp>
 #include <SFML/Graphics.hpp>
@@ -842,6 +843,34 @@ static bool apply_external_ir_setting(ir::Config &config, const std::string &key
 	}
 }
 
+// Bottom screen mirror: picks the bottom screen out of the frame that was just converted and gives it to the thread
+// that sends it to the slave 3DS. Only done when that thread asks for a picture, so it costs nothing the rest of the time.
+static void submit_bottom_mirror_frame(ir::BottomMirror &mirror, CaptureStatus *status, VideoOutputData *frame, InputVideoDataType video_data_type) {
+	const CaptureDevice &device = status->device;
+	if(!device.is_3ds)
+		return; // The picture is always the 320x240 screen of a 3DS
+	ir::MirrorPixelFormat format = ir::MirrorPixelFormat::RGB888;
+	switch(video_data_type) {
+		case VIDEO_DATA_BGR:
+			format = ir::MirrorPixelFormat::BGR888;
+			break;
+		case VIDEO_DATA_RGB16:
+			format = ir::MirrorPixelFormat::RGB565;
+			break;
+		case VIDEO_DATA_BGR16:
+			format = ir::MirrorPixelFormat::BGR565;
+			break;
+		default:
+			break;
+	}
+	const int stride = ir::mirror_frame_stride(get_3d_enabled(status), device.continuous_3d_screens, device.base_rotation);
+	int region_x, region_y, region_width, region_height;
+	ir::mirror_bottom_region(device.base_rotation, device.bot_screen_x, device.bot_screen_y, region_x, region_y, region_width, region_height);
+	static uint16_t picture[BMP_WIDTH * BMP_HEIGHT];
+	if(ir::mirror_extract_bottom_screen((const uint8_t*)frame, MAX_IN_VIDEO_SIZE, format, stride, region_x, region_y, device.base_rotation, picture))
+		mirror.submit_frame(picture);
+}
+
 static std::vector<ctl::Result> apply_external_settings(const std::vector<ctl::Setting> &settings, FrontendData *frontend_data, AudioData *audio_data, CaptureStatus *capture_status, ir::Manager &ir_manager) {
 	std::vector<ctl::Result> results;
 	const std::string state_before = layout_state_text(frontend_data, capture_status);
@@ -945,6 +974,9 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 	if(ir::motion_backend_available())
 		ir_manager.set_motion_source(ir::poll_motion_sdl, ir::close_motion_sdl, ir::configure_motion_sdl);
 	ir_manager.start();
+	// Sends the bottom screen to a second 3DS if the settings say so (settings are in input_redirection.cfg)
+	ir::BottomMirror bottom_mirror;
+	bottom_mirror.start(&ir_manager);
 	ctl::Server control_server;
 	bool did_first_connection = false;
 	const double max_time_no_frames_allowed = MAX_ALLOWED_NO_FRAME_TIME;
@@ -1060,6 +1092,8 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 						bool conversion_success = convertVideoToOutput(out_buf, endianness, data_buffer, &capture_data->status, frontend_data.display_data.interleaved_3d);
 						if(!conversion_success)
 							UpdateOutText(out_text_data, "", "Video conversion failed...", TEXT_KIND_NORMAL);
+						else if(bottom_mirror.wants_frame())
+							submit_bottom_mirror_frame(bottom_mirror, &capture_data->status, out_buf, video_data_type);
 					}
 					last_valid_frame_time = std::chrono::high_resolution_clock::now();
 					no_data_consecutive = 0;
@@ -1161,6 +1195,12 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 			UpdateOutText(out_text_data, ir_text, ir_text, (ir_status == ir::Status::RETRYING) ? TEXT_KIND_WARNING : TEXT_KIND_NORMAL);
 
 		{
+			ir::MirrorStatus mirror_status;
+			std::string mirror_text;
+			if(bottom_mirror.consume_status_change(mirror_status, mirror_text))
+				UpdateOutText(out_text_data, mirror_text, mirror_text, ((mirror_status == ir::MirrorStatus::PORT_IN_USE) || (mirror_status == ir::MirrorStatus::NO_VIDEO)) ? TEXT_KIND_WARNING : TEXT_KIND_NORMAL);
+		}
+		{
 			// Messages of the virtual mouse and of the motion data switch: shown on every screen like the other IR messages
 			std::string ir_notification_text;
 			int ir_notification_kind;
@@ -1253,6 +1293,7 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 	if(override_data.print_controller_list)
 		joystick_print_all(false);
 
+	bottom_mirror.stop();
 	ir_manager.stop();
 	if(!skip_io)
 		ir_manager.save(ir_cfg_path);

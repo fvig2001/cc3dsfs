@@ -294,6 +294,9 @@ int save_config(const std::string &path, const Config &config) {
 	file << "right_x_axis=" << config.right_x_axis << std::endl;
 	file << "right_y_axis=" << config.right_y_axis << std::endl;
 	file << "send_rate_hz=" << config.send_rate_hz << std::endl;
+	file << "mirror_enabled=" << config.mirror_enabled << std::endl;
+	file << "mirror_ip=" << config.mirror_ip << std::endl;
+	file << "mirror_interval_ms=" << config.mirror_interval_ms << std::endl;
 	file << "motion_enabled=" << config.motion_enabled << std::endl;
 	file << "sdl_buttons=" << config.sdl_buttons << std::endl;
 	file << "send_gyro=" << config.send_gyro << std::endl;
@@ -345,6 +348,9 @@ SettingResult apply_config_setting(Config &config, const std::string &key, const
 	if(key == "right_x_axis") return set_int(config.right_x_axis, 0, NUM_JOY_AXES - 1);
 	if(key == "right_y_axis") return set_int(config.right_y_axis, 0, NUM_JOY_AXES - 1);
 	if(key == "send_rate_hz") return set_int(config.send_rate_hz, MIN_SEND_RATE_HZ, MAX_SEND_RATE_HZ);
+	if(key == "mirror_enabled") return set_bool(config.mirror_enabled);
+	if(key == "mirror_ip") { config.mirror_ip = value; return SettingResult::APPLIED; }
+	if(key == "mirror_interval_ms") return set_int(config.mirror_interval_ms, MIN_MIRROR_INTERVAL_MS, MAX_MIRROR_INTERVAL_MS);
 	if(key == "motion_enabled") return set_bool(config.motion_enabled);
 	if(key == "sdl_buttons") return set_bool(config.sdl_buttons);
 	if(key == "send_gyro") return set_bool(config.send_gyro);
@@ -835,7 +841,8 @@ std::string format_joycon_pair(const JoyconPair &pair) {
 
 bool is_profile_setting_allowed(const std::string &key) {
 	// The connection to the 3DS is not something that depends on the controller
-	return (key != "enabled") && (key != "ip") && (key != "send_rate_hz") && (key != "touch_enabled");
+	return (key != "enabled") && (key != "ip") && (key != "send_rate_hz") && (key != "touch_enabled") &&
+		(key != "mirror_enabled") && (key != "mirror_ip") && (key != "mirror_interval_ms");
 }
 
 static std::string trim_text(const std::string &text) {

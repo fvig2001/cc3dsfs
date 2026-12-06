@@ -36,6 +36,10 @@ constexpr uint32_t MOTION_FLAG_ACCEL = 1u << 0;
 constexpr uint32_t MOTION_FLAG_GYRO = 1u << 1;
 constexpr int MIN_SEND_RATE_HZ = 20;
 constexpr int MAX_SEND_RATE_HZ = 250;
+// Bottom screen mirror: how often (milliseconds) the picture of the bottom screen is sent to the slave 3DS
+constexpr int MIN_MIRROR_INTERVAL_MS = 1;
+constexpr int MAX_MIRROR_INTERVAL_MS = 5000;
+constexpr int DEFAULT_MIRROR_INTERVAL_MS = 200;
 constexpr int MAX_JOY_BUTTONS = 32;
 constexpr int NUM_JOY_AXES = 8; // Same order as sf::Joystick::Axis: X, Y, Z, R, U, V, PovX, PovY
 
@@ -136,6 +140,12 @@ struct Config {
 	// How many times per second at most the system cursor is moved. Every move makes the system redraw the cursor and
 	// tell the windows under it: lower it if drawing is slow while the virtual mouse is on.
 	int virtual_mouse_update_hz = 60;
+	// Bottom screen mirror (see BottomMirror.hpp): sends the picture of the bottom screen to a second 3DS (the
+	// "3DS slave console") running the Input Redirection Client, so its user can see where to touch.
+	// It works with the bottom screen hidden too. mirror_ip is the address of that slave 3DS.
+	bool mirror_enabled = false;
+	std::string mirror_ip;
+	int mirror_interval_ms = DEFAULT_MIRROR_INTERVAL_MS;
 	float gyro_counts_per_dps = 14.375f; // 3DS raw gyro units per degree per second
 	float accel_counts_per_g = 512.0f;   // 3DS raw accelerometer units per g
 	float gyro_deadzone_dps = 0.5f;      // Rates below this are sent as 0 (kills the noise of a resting controller)
