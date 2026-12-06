@@ -1199,6 +1199,14 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 			std::string mirror_text;
 			if(bottom_mirror.consume_status_change(mirror_status, mirror_text))
 				UpdateOutText(out_text_data, mirror_text, mirror_text, ((mirror_status == ir::MirrorStatus::PORT_IN_USE) || (mirror_status == ir::MirrorStatus::NO_VIDEO)) ? TEXT_KIND_WARNING : TEXT_KIND_NORMAL);
+			// The slave 3DS sends its inputs here and they are merged with the ones of this program
+			static bool slave_inputs_merged = false;
+			const bool relaying = bottom_mirror.is_relaying();
+			if(relaying != slave_inputs_merged) {
+				slave_inputs_merged = relaying;
+				const std::string relay_text = relaying ? "Slave 3DS inputs are now merged with the ones of this program" : "Slave 3DS inputs are no longer merged";
+				UpdateOutText(out_text_data, relay_text, relay_text, TEXT_KIND_NORMAL);
+			}
 		}
 		{
 			// Messages of the virtual mouse and of the motion data switch: shown on every screen like the other IR messages

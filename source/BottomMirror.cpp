@@ -145,11 +145,21 @@ static void mirror_ensure_winsock() {
 		done = true;
 	}
 }
+static void mirror_socket_setup(mirror_socket_t s) {
+	// Without this, a "port unreachable" answer to a datagram makes the next receive fail on Windows
+	#ifndef SIO_UDP_CONNRESET
+	#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+	#endif
+	DWORD bytes = 0;
+	BOOL behavior = FALSE;
+	WSAIoctl(s, SIO_UDP_CONNRESET, &behavior, sizeof(behavior), NULL, 0, &bytes, NULL, NULL);
+}
 #else
 typedef int mirror_socket_t;
 static const mirror_socket_t MIRROR_INVALID_SOCK = -1;
 static void mirror_close_socket(mirror_socket_t s) { ::close(s); }
 static void mirror_ensure_winsock() {}
+static void mirror_socket_setup(mirror_socket_t) {}
 #endif
 
 typedef std::chrono::steady_clock mirror_clock;
@@ -170,8 +180,9 @@ static void mirror_wait_until(mirror_clock::time_point target) {
 }
 
 // How fast a picture is sent: groups of fragments with a pause after each, so the 3DS Wi-Fi and its receiving loop
-// aren't flooded (a 3DS can't take much more than about 1.5 MB/s). 4 fragments of 1224 bytes every 3 ms is 1.6 MB/s.
-static const int FRAGMENTS_PER_BURST = 4;
+// aren't flooded (a 3DS drops datagrams that arrive faster than it can read them). 2 fragments of 1224 bytes every
+// 3 ms is 0.8 MB/s: a picture takes about 190 ms. What is lost anyway is asked for again by the 3DS (NACK).
+static const int FRAGMENTS_PER_BURST = 2;
 static const std::chrono::microseconds BURST_PERIOD(3000);
 // How long the picture is waited for before telling the 3DS that there is no video
 static const std::chrono::seconds NO_VIDEO_AFTER(2);
@@ -186,12 +197,77 @@ static bool is_would_block() {
 #endif
 }
 
+static bool send_datagram(mirror_socket_t sock, const sockaddr_in &peer, const uint8_t *data, int size) {
+	int sent = (int)sendto(sock, (const char*)data, size, 0, (const sockaddr*)&peer, sizeof(peer));
+	if((sent != size) && is_would_block()) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		sent = (int)sendto(sock, (const char*)data, size, 0, (const sockaddr*)&peer, sizeof(peer));
+	}
+	return sent == size;
+}
+
+// Sends the fragments of a picture. all = every fragment, otherwise only the ones set in missing[16]. Returns false if
+// the 3DS can't be reached (the rest is dropped).
+static bool send_fragments(mirror_socket_t sock, const sockaddr_in &peer, uint32_t frame_id, const uint8_t *bytes, bool all, const uint8_t missing[16]) {
+	uint8_t packet[BMP_MAX_PACKET_SIZE];
+	mirror_clock::time_point next_burst = mirror_clock::now() + BURST_PERIOD;
+	int in_burst = 0;
+	for(int index = 0; index < BMP_FRAGMENTS_PER_FRAME; index++) {
+		if(!all && !(missing[index >> 3] & (1 << (index & 7))))
+			continue;
+		const size_t offset = (size_t)index * BMP_FRAGMENT_PAYLOAD;
+		const size_t length = std::min((size_t)BMP_FRAGMENT_PAYLOAD, (size_t)BMP_FRAME_BYTES - offset);
+		bmp_fragment_t fragment;
+		fragment.frame_id = frame_id;
+		fragment.index = (uint16_t)index;
+		fragment.count = BMP_FRAGMENTS_PER_FRAME;
+		fragment.width = BMP_WIDTH;
+		fragment.height = BMP_HEIGHT;
+		fragment.format = BMP_FORMAT_RGB565;
+		fragment.payload_len = (uint16_t)length;
+		bmp_write_fragment_header(packet, &fragment);
+		memcpy(packet + BMP_FRAGMENT_HEADER_SIZE, bytes + offset, length);
+		if(!send_datagram(sock, peer, packet, (int)(BMP_FRAGMENT_HEADER_SIZE + length)))
+			return false;
+
+		if(++in_burst == FRAGMENTS_PER_BURST) {
+			in_burst = 0;
+			mirror_wait_until(next_burst);
+			next_burst += BURST_PERIOD;
+			if(next_burst < mirror_clock::now())
+				next_burst = mirror_clock::now() + BURST_PERIOD; // Fell behind: don't catch up with a flood
+		}
+	}
+	return true;
+}
+
+// The address (IPv4, network order) of the slave 3DS as written in the settings. false if there is none.
+static bool resolve_slave(const std::string &host, uint32_t &address_be) {
+	if(host.empty())
+		return false;
+	mirror_ensure_winsock();
+	addrinfo hints;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+	addrinfo *result = NULL;
+	if((getaddrinfo(host.c_str(), NULL, &hints, &result) != 0) || (result == NULL))
+		return false;
+	sockaddr_in addr;
+	memcpy(&addr, result->ai_addr, sizeof(addr));
+	freeaddrinfo(result);
+	address_be = addr.sin_addr.s_addr;
+	return true;
+}
+
 // ---------------------------------------------------------------------------
 // BottomMirror
 // ---------------------------------------------------------------------------
 
 BottomMirror::BottomMirror() {
 	memset(this->frame_bytes, 0, sizeof(this->frame_bytes));
+	memset(this->picture_bytes, 0, sizeof(this->picture_bytes));
+	memset(this->resend_missing, 0, sizeof(this->resend_missing));
 }
 
 BottomMirror::~BottomMirror() {
@@ -204,13 +280,17 @@ void BottomMirror::start(Manager *manager) {
 	this->manager = manager;
 	this->running = true;
 	this->worker = std::thread(&BottomMirror::thread_main, this);
+	this->sender = std::thread(&BottomMirror::sender_main, this);
 }
 
 void BottomMirror::stop() {
 	if(!this->running.exchange(false))
 		return;
+	this->send_cv.notify_all();
 	if(this->worker.joinable())
 		this->worker.join();
+	if(this->sender.joinable())
+		this->sender.join();
 	this->frame_wanted = false;
 }
 
@@ -228,6 +308,11 @@ void BottomMirror::submit_frame(const uint16_t *pixels) {
 MirrorStatus BottomMirror::get_status() const {
 	std::lock_guard<std::mutex> lock(this->mtx);
 	return this->status;
+}
+
+bool BottomMirror::is_relaying() const {
+	std::lock_guard<std::mutex> lock(this->mtx);
+	return this->relaying;
 }
 
 std::string BottomMirror::status_text(MirrorStatus status, const std::string &ip) {
@@ -258,60 +343,45 @@ bool BottomMirror::consume_status_change(MirrorStatus &new_status, std::string &
 	return true;
 }
 
-// Sends one picture. Returns false if the 3DS can't be reached (the picture is dropped).
-static bool send_picture(mirror_socket_t sock, const sockaddr_in &peer, uint32_t frame_id, const uint8_t *bytes) {
-	uint8_t packet[BMP_MAX_PACKET_SIZE];
-	mirror_clock::time_point next_burst = mirror_clock::now() + BURST_PERIOD;
-	for(int index = 0; index < BMP_FRAGMENTS_PER_FRAME; index++) {
-		const size_t offset = (size_t)index * BMP_FRAGMENT_PAYLOAD;
-		const size_t length = std::min((size_t)BMP_FRAGMENT_PAYLOAD, (size_t)BMP_FRAME_BYTES - offset);
-		bmp_fragment_t fragment;
-		fragment.frame_id = frame_id;
-		fragment.index = (uint16_t)index;
-		fragment.count = BMP_FRAGMENTS_PER_FRAME;
-		fragment.width = BMP_WIDTH;
-		fragment.height = BMP_HEIGHT;
-		fragment.format = BMP_FORMAT_RGB565;
-		fragment.payload_len = (uint16_t)length;
-		bmp_write_fragment_header(packet, &fragment);
-		memcpy(packet + BMP_FRAGMENT_HEADER_SIZE, bytes + offset, length);
+// Sends pictures (and repairs) to the 3DS. It is a thread of its own because a picture takes a couple of hundred
+// milliseconds to send, and the thread that listens (requests, inputs of the 3DS, repair requests) can't wait for that.
+void BottomMirror::sender_main() {
+	std::unique_lock<std::mutex> lock(this->mtx);
+	while(this->running.load()) {
+		this->send_cv.wait(lock, [this]{ return (!this->running.load()) || this->send_pending || this->resend_pending; });
+		if(!this->running.load())
+			break;
+		const mirror_socket_t sock = (mirror_socket_t)this->shared_socket.load();
+		sockaddr_in peer;
+		memset(&peer, 0, sizeof(peer));
+		peer.sin_family = AF_INET;
+		peer.sin_addr.s_addr = this->peer_address_be;
+		peer.sin_port = this->peer_port_be;
 
-		const int total = (int)(BMP_FRAGMENT_HEADER_SIZE + length);
-		int sent = (int)sendto(sock, (const char*)packet, total, 0, (const sockaddr*)&peer, sizeof(peer));
-		if((sent != total) && is_would_block()) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(2));
-			sent = (int)sendto(sock, (const char*)packet, total, 0, (const sockaddr*)&peer, sizeof(peer));
+		bool all = false;
+		uint8_t missing[16];
+		const uint32_t frame_id = this->picture_id;
+		if(this->send_pending) {
+			all = true;
+			memset(missing, 0, sizeof(missing));
+			this->send_pending = false;
+			this->resend_pending = false; // Everything is sent anyway
+			memset(this->resend_missing, 0, sizeof(this->resend_missing));
 		}
-		if(sent != total)
-			return false;
-
-		if(((index + 1) % FRAGMENTS_PER_BURST) == 0) {
-			mirror_wait_until(next_burst);
-			next_burst += BURST_PERIOD;
-			if(next_burst < mirror_clock::now())
-				next_burst = mirror_clock::now() + BURST_PERIOD; // Fell behind: don't catch up with a flood
+		else {
+			memcpy(missing, this->resend_missing, sizeof(missing));
+			memset(this->resend_missing, 0, sizeof(this->resend_missing));
+			this->resend_pending = false;
 		}
+		this->sending = true;
+		lock.unlock();
+		if(sock != MIRROR_INVALID_SOCK)
+			send_fragments(sock, peer, frame_id, this->picture_bytes, all, missing);
+		lock.lock();
+		this->sending = false;
+		// Time for the 3DS to ask for what it didn't get before the next picture makes it give up on this one
+		this->hold_until = mirror_clock::now() + std::chrono::milliseconds(all ? BMP_REPAIR_HOLD_MS : BMP_REPAIR_HOLD_NACK_MS);
 	}
-	return true;
-}
-
-// The address (IPv4, network order) of the slave 3DS as written in the settings. false if there is none.
-static bool resolve_slave(const std::string &host, uint32_t &address_be) {
-	if(host.empty())
-		return false;
-	mirror_ensure_winsock();
-	addrinfo hints;
-	memset(&hints, 0, sizeof(hints));
-	hints.ai_family = AF_INET;
-	hints.ai_socktype = SOCK_DGRAM;
-	addrinfo *result = NULL;
-	if((getaddrinfo(host.c_str(), NULL, &hints, &result) != 0) || (result == NULL))
-		return false;
-	sockaddr_in addr;
-	memcpy(&addr, result->ai_addr, sizeof(addr));
-	freeaddrinfo(result);
-	address_be = addr.sin_addr.s_addr;
-	return true;
 }
 
 void BottomMirror::thread_main() {
@@ -329,10 +399,14 @@ void BottomMirror::thread_main() {
 	memset(&peer, 0, sizeof(peer));
 	mirror_clock::time_point last_request{};
 
+	bool have_sequence = false;
+	uint32_t last_sequence = 0;
+	mirror_clock::time_point last_input_accepted{};
+	bool relaying_now = false;
+
 	mirror_clock::time_point next_due = mirror_clock::now();
 	mirror_clock::time_point wanted_since{};
 	uint32_t frame_id = 0;
-	uint8_t send_buffer[BMP_FRAME_BYTES];
 
 	while(this->running.load()) {
 		Config cfg = this->manager->get_config();
@@ -343,6 +417,7 @@ void BottomMirror::thread_main() {
 			sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 			bool ok = (sock != MIRROR_INVALID_SOCK);
 			if(ok) {
+				mirror_socket_setup(sock);
 				sockaddr_in local;
 				memset(&local, 0, sizeof(local));
 				local.sin_family = AF_INET;
@@ -357,6 +432,7 @@ void BottomMirror::thread_main() {
 			port_in_use = !ok;
 			if(!ok)
 				next_bind_try = now + BIND_RETRY;
+			this->shared_socket = (long long)sock;
 		}
 
 		// (Re)resolves the slave address when the setting changed. Called again after waiting, so a request is
@@ -366,11 +442,12 @@ void BottomMirror::thread_main() {
 				resolved_host = cfg.mirror_ip;
 				slave_valid = resolve_slave(resolved_host, slave_address);
 				have_request = false; // Another 3DS now: it has to introduce itself again
+				have_sequence = false;
 			}
 		};
 		refresh_slave();
 
-		// Wait for a request, but not long if a picture is due or being waited for
+		// Wait for something to arrive, but not long if a picture is due or being waited for
 		int timeout_ms = 50;
 		if(this->frame_wanted.load())
 			timeout_ms = 2;
@@ -384,7 +461,7 @@ void BottomMirror::thread_main() {
 			timeval timeout;
 			timeout.tv_sec = 0;
 			timeout.tv_usec = timeout_ms * 1000;
-			for(int drained = 0; drained < 16; drained++) {
+			for(int drained = 0; drained < 64; drained++) {
 				const int ready = select((int)sock + 1, &readable, NULL, NULL, &timeout);
 				if(ready <= 0)
 					break;
@@ -392,7 +469,7 @@ void BottomMirror::thread_main() {
 					cfg = this->manager->get_config();
 					refresh_slave();
 				}
-				uint8_t buffer[64];
+				uint8_t buffer[128];
 				sockaddr_in from;
 #ifdef _WIN32
 				int from_length = sizeof(from);
@@ -401,11 +478,18 @@ void BottomMirror::thread_main() {
 #endif
 				const int received = (int)recvfrom(sock, (char*)buffer, sizeof(buffer), 0, (sockaddr*)&from, &from_length);
 				if(received > 0) {
-					uint32_t nonce;
-					if(bmp_parse_request(buffer, (size_t)received, &nonce)) {
-						const bool is_slave = slave_valid && (from.sin_addr.s_addr == slave_address);
+					const bool is_slave = slave_valid && (from.sin_addr.s_addr == slave_address);
+					// Inputs are only taken from the slave 3DS, and only if they have somewhere to go
+					const bool can_relay = is_slave && cfg.enabled && !cfg.ip.empty();
+					uint32_t nonce, sequence, nack_frame;
+					uint8_t missing[16];
+					const uint8_t *input_frame;
+					size_t input_size;
+					const int type = bmp_packet_type(buffer, (size_t)received);
+					if((type == BMP_TYPE_REQUEST) && bmp_parse_request(buffer, (size_t)received, &nonce)) {
 						bmp_reply_t reply;
 						reply.nonce = nonce;
+						reply.flags = can_relay ? BMP_REPLY_FLAG_RELAY : 0;
 						reply.interval_ms = (uint16_t)std::min(std::max(cfg.mirror_interval_ms, MIN_MIRROR_INTERVAL_MS), MAX_MIRROR_INTERVAL_MS);
 						reply.width = BMP_WIDTH;
 						reply.height = BMP_HEIGHT;
@@ -427,6 +511,27 @@ void BottomMirror::thread_main() {
 							last_request = mirror_clock::now();
 						}
 					}
+					else if((type == BMP_TYPE_INPUT) && can_relay && bmp_parse_input(buffer, (size_t)received, &sequence, &input_frame, &input_size)) {
+						const auto t = mirror_clock::now();
+						// Datagrams can arrive out of order: an older one must not undo a newer one
+						const bool newer = (!have_sequence) || ((int32_t)(sequence - last_sequence) > 0) || (t - last_input_accepted > std::chrono::seconds(1));
+						if(newer) {
+							have_sequence = true;
+							last_sequence = sequence;
+							last_input_accepted = t;
+							this->manager->set_remote_frame(input_frame, (int)input_size);
+						}
+					}
+					else if((type == BMP_TYPE_NACK) && is_slave && bmp_parse_nack(buffer, (size_t)received, &nack_frame, missing)) {
+						std::lock_guard<std::mutex> lock(this->mtx);
+						if(this->have_picture && (nack_frame == this->picture_id) && !this->send_pending) {
+							for(int i = 0; i < 16; i++)
+								this->resend_missing[i] |= missing[i];
+							this->resend_pending = true;
+							this->hold_until = mirror_clock::now() + std::chrono::milliseconds(BMP_REPAIR_HOLD_NACK_MS);
+							this->send_cv.notify_one();
+						}
+					}
 				}
 				FD_ZERO(&readable);
 				FD_SET(sock, &readable);
@@ -443,37 +548,43 @@ void BottomMirror::thread_main() {
 
 		// Is a 3DS connected? It is while it keeps asking
 		const auto after = mirror_clock::now();
-		const bool connected = cfg.mirror_enabled && slave_valid && have_request &&
-			((after - last_request) <= std::chrono::milliseconds(BMP_CONNECTED_TIMEOUT_MS));
+		const bool asked_recently = slave_valid && have_request && ((after - last_request) <= std::chrono::milliseconds(BMP_CONNECTED_TIMEOUT_MS));
+		const bool connected = cfg.mirror_enabled && asked_recently;
+
+		// The inputs of a 3DS that went away must not stay pressed
+		const bool relaying_should = asked_recently && cfg.enabled && !cfg.ip.empty();
+		if(relaying_now && !relaying_should)
+			this->manager->clear_remote_frame();
+		relaying_now = relaying_should;
 
 		bool no_video = false;
 		if(connected) {
-			bool ready = false;
-			{
-				std::lock_guard<std::mutex> lock(this->mtx);
-				if(this->frame_ready) {
-					memcpy(send_buffer, this->frame_bytes, sizeof(send_buffer));
-					this->frame_ready = false;
-					ready = true;
-				}
-			}
-			if(ready) {
-				const auto started = mirror_clock::now();
-				send_picture(sock, peer, frame_id++, send_buffer);
+			std::lock_guard<std::mutex> lock(this->mtx);
+			const bool busy = this->send_pending || this->sending || this->resend_pending;
+			if(this->frame_ready && !busy && (after >= this->hold_until)) {
+				// A picture to send. The thread that sends has its own copy, so the next one can be prepared meanwhile
+				memcpy(this->picture_bytes, this->frame_bytes, sizeof(this->picture_bytes));
+				this->frame_ready = false;
+				this->picture_id = ++frame_id;
+				this->have_picture = true;
+				this->peer_address_be = peer.sin_addr.s_addr;
+				this->peer_port_be = peer.sin_port;
+				this->send_pending = true;
 				// The interval counts from the start of the previous picture; a slow link just sends back to back
-				next_due = started + std::chrono::milliseconds(interval_ms);
+				next_due = after + std::chrono::milliseconds(interval_ms);
+				this->send_cv.notify_one();
 			}
-			else if(!this->frame_wanted.load() && (mirror_clock::now() >= next_due)) {
-				wanted_since = mirror_clock::now();
+			else if(!this->frame_wanted.load() && !this->frame_ready && !busy && (after >= next_due) && (after >= this->hold_until)) {
+				wanted_since = after;
 				this->frame_wanted = true;
 			}
-			no_video = this->frame_wanted.load() && (mirror_clock::now() - wanted_since > NO_VIDEO_AFTER);
+			no_video = this->frame_wanted.load() && (after - wanted_since > NO_VIDEO_AFTER);
 		}
 		else {
 			this->frame_wanted = false;
 			std::lock_guard<std::mutex> lock(this->mtx);
 			this->frame_ready = false;
-			next_due = mirror_clock::now();
+			next_due = after;
 		}
 
 		MirrorStatus new_status;
@@ -493,12 +604,27 @@ void BottomMirror::thread_main() {
 			std::lock_guard<std::mutex> lock(this->mtx);
 			this->status = new_status;
 			this->status_ip = cfg.mirror_ip;
+			this->relaying = relaying_now;
 		}
 	}
 
 	this->frame_wanted = false;
-	if(sock != MIRROR_INVALID_SOCK)
+	this->shared_socket = (long long)MIRROR_INVALID_SOCK;
+	if(relaying_now)
+		this->manager->clear_remote_frame();
+	this->send_cv.notify_all();
+	if(sock != MIRROR_INVALID_SOCK) {
+		// Give the sender thread a moment to leave a send in progress
+		for(int i = 0; i < 200; i++) {
+			{
+				std::lock_guard<std::mutex> lock(this->mtx);
+				if(!this->sending)
+					break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
 		mirror_close_socket(sock);
+	}
 }
 
 }

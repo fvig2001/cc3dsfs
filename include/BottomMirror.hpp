@@ -7,7 +7,10 @@
 // The protocol is described in BottomMirrorProtocol.h (shared with the 3DS client):
 //  - the slave 3DS asks (UDP request to port 4952 of this PC) once a second whether the picture is being sent;
 //  - while it keeps asking, and its address is the one set as "slave 3DS IP", the picture is sent to it as
-//    320x240 RGB565 fragments every `mirror_interval_ms` milliseconds.
+//    320x240 RGB565 fragments every `mirror_interval_ms` milliseconds. Fragments that get lost are sent again when
+//    the 3DS asks for them.
+//  - the inputs of the slave 3DS come here too (instead of going to the controlled 3DS, where they would fight with
+//    the ones this program sends): they are merged into the frames of the Input Redirection manager.
 // The bottom screen doesn't have to be visible in any window: the picture is taken from the captured frame.
 //
 // Like InputRedirection.hpp, this file doesn't depend on SFML so its logic can be unit tested alone.
@@ -70,22 +73,40 @@ public:
 	void submit_frame(const uint16_t *pixels);
 
 	MirrorStatus get_status() const;
+	// True while the inputs of the slave 3DS are being merged into the ones that are sent
+	bool is_relaying() const;
 	// Returns true (once) if the status changed since the last call, and fills in the new text.
 	bool consume_status_change(MirrorStatus &new_status, std::string &text);
 	static std::string status_text(MirrorStatus status, const std::string &ip);
 
 private:
-	void thread_main();
+	void thread_main();   // Listens: requests, inputs of the 3DS, repair requests; decides when a picture is due
+	void sender_main();   // Sends pictures and repairs (slow: a picture takes about 200 ms)
 
 	Manager *manager = nullptr;
 	std::thread worker;
+	std::thread sender;
 	std::atomic<bool> running{false};
 	std::atomic<bool> frame_wanted{false};
+	std::atomic<long long> shared_socket{-1}; // The socket of the listening thread, also used by the sending thread
 
 	mutable std::mutex mtx;
 	// Written by submit_frame, read by the thread. frame_bytes is the picture as little endian bytes.
 	uint8_t frame_bytes[BMP_FRAME_BYTES];
 	bool frame_ready = false;
+	// The picture being sent (or last sent, to repair it) and what the sending thread has to do with it
+	std::condition_variable send_cv;
+	uint8_t picture_bytes[BMP_FRAME_BYTES];
+	uint32_t picture_id = 0;
+	bool have_picture = false;
+	bool send_pending = false;     // A whole new picture
+	bool resend_pending = false;   // Only the fragments in resend_missing
+	uint8_t resend_missing[16];
+	bool sending = false;
+	uint32_t peer_address_be = 0;
+	uint16_t peer_port_be = 0;
+	std::chrono::steady_clock::time_point hold_until{}; // No new picture before this: the 3DS may still ask for repairs
+	bool relaying = false;
 	MirrorStatus status = MirrorStatus::DISABLED;
 	MirrorStatus last_reported_status = MirrorStatus::DISABLED;
 	std::string status_ip;

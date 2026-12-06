@@ -379,6 +379,331 @@ static void test_no_video() {
 	mirror.stop();
 }
 
+// ---------------------------------------------------------------------------
+// Merging the inputs of the slave 3DS
+// ---------------------------------------------------------------------------
+
+static void put32(uint8_t *p, uint32_t v) { p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; p[2] = (v >> 16) & 0xFF; p[3] = (v >> 24) & 0xFF; }
+static uint32_t get32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+static void idle_frame(uint8_t *f) {
+	put32(f, 0xFFF); put32(f + 4, 0x02000000); put32(f + 8, 0x007FF7FF); put32(f + 12, 0x80800081); put32(f + 16, 0);
+}
+
+static void test_merge() {
+	uint8_t local[MOTION_FRAME_SIZE], remote[MOTION_FRAME_SIZE];
+
+	// Two idle frames stay idle
+	idle_frame(local); idle_frame(remote);
+	CHECK_EQ(merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE), FRAME_SIZE);
+	uint8_t idle[FRAME_SIZE]; idle_frame(idle);
+	CHECK(memcmp(local, idle, FRAME_SIZE) == 0);
+
+	// A pressed on the slave, B pressed locally: both are pressed (bit = 0)
+	idle_frame(local); idle_frame(remote);
+	put32(remote, 0xFFF & ~1u); put32(local, 0xFFF & ~2u);
+	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
+	CHECK_EQ(get32(local), 0xFFC);
+
+	// The idle slave never undoes what is pressed here, and the other way round
+	idle_frame(local); idle_frame(remote);
+	put32(local, 0xFFF & ~1u);
+	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
+	CHECK_EQ(get32(local), 0xFFE);
+
+	// Touch and circle pad: the slave's when used, otherwise the local ones
+	idle_frame(local); idle_frame(remote);
+	put32(local + 4, 0x01000000 | (100 << 12) | 200);
+	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
+	CHECK_EQ(get32(local + 4), 0x01000000u | (100 << 12) | 200);
+	put32(remote + 4, 0x01000000 | (7 << 12) | 9);
+	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
+	CHECK_EQ(get32(local + 4), 0x01000000u | (7 << 12) | 9);
+	idle_frame(local); idle_frame(remote);
+	put32(local + 8, 0x00ABC123); put32(remote + 8, 0x007FF7FF);
+	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
+	CHECK_EQ(get32(local + 8), 0x00ABC123);
+	put32(remote + 8, 0x00111222);
+	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
+	CHECK_EQ(get32(local + 8), 0x00111222);
+
+	// C-Stick / ZL / ZR: ZR from the slave and ZL from here are both on; the slave's stick wins when it is moved
+	idle_frame(local); idle_frame(remote);
+	put32(local + 12, (0x90u << 24) | (0x70u << 16) | (4u << 8) | 0x81);   // ZL, stick moved
+	put32(remote + 12, (0x80u << 24) | (0x80u << 16) | (2u << 8) | 0x81);  // ZR, stick idle
+	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
+	CHECK_EQ(get32(local + 12), (0x90u << 24) | (0x70u << 16) | (6u << 8) | 0x81);
+	put32(remote + 12, (0x20u << 24) | (0x30u << 16) | (2u << 8) | 0x81);  // the slave moves its stick
+	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
+	CHECK_EQ(get32(local + 12), (0x20u << 24) | (0x30u << 16) | (6u << 8) | 0x81);
+
+	// HOME
+	idle_frame(local); idle_frame(remote);
+	put32(remote + 16, 1);
+	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
+	CHECK_EQ(get32(local + 16), 1);
+
+	// Motion: the slave's when it sends some; a slave without motion keeps the local one
+	idle_frame(local); idle_frame(remote);
+	for(int i = 0; i < 16; i++) { local[FRAME_SIZE + i] = 0; remote[FRAME_SIZE + i] = 0; }
+	local[FRAME_SIZE] = 5; put32(local + FRAME_SIZE + 12, 3);
+	CHECK_EQ(merge_remote_frame(local, MOTION_FRAME_SIZE, remote, FRAME_SIZE), MOTION_FRAME_SIZE);
+	CHECK_EQ(local[FRAME_SIZE], 5);
+	remote[FRAME_SIZE] = 9; put32(remote + FRAME_SIZE + 12, 3);
+	CHECK_EQ(merge_remote_frame(local, MOTION_FRAME_SIZE, remote, MOTION_FRAME_SIZE), MOTION_FRAME_SIZE);
+	CHECK_EQ(local[FRAME_SIZE], 9);
+	idle_frame(local);
+	CHECK_EQ(merge_remote_frame(local, FRAME_SIZE, remote, MOTION_FRAME_SIZE), MOTION_FRAME_SIZE);  // only the slave has motion
+	CHECK_EQ(local[FRAME_SIZE], 9);
+	put32(remote + FRAME_SIZE + 12, 0);                                                              // flags say: no valid data
+	idle_frame(local);
+	CHECK_EQ(merge_remote_frame(local, FRAME_SIZE, remote, MOTION_FRAME_SIZE), FRAME_SIZE);
+
+	// Garbage in: nothing happens
+	idle_frame(local);
+	CHECK_EQ(merge_remote_frame(local, FRAME_SIZE, NULL, 0), FRAME_SIZE);
+	CHECK_EQ(merge_remote_frame(local, FRAME_SIZE, remote, 8), FRAME_SIZE);
+}
+
+// A stand-in for the controlled 3DS: collects what this program sends to port 4950
+struct FakeMaster {
+	int sock = -1;
+	FakeMaster() {
+		sock = socket(AF_INET, SOCK_DGRAM, 0);
+		int yes = 1; setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+		sockaddr_in me; memset(&me, 0, sizeof(me));
+		me.sin_family = AF_INET; me.sin_addr.s_addr = inet_addr("127.0.0.1"); me.sin_port = htons(4950);
+		bind(sock, (sockaddr*)&me, sizeof(me));
+	}
+	~FakeMaster() { close(sock); }
+	void flush() { uint8_t b[64]; fd_set r; timeval tv; for(;;) { FD_ZERO(&r); FD_SET(sock, &r); tv.tv_sec = 0; tv.tv_usec = 0; if(select(sock + 1, &r, NULL, NULL, &tv) <= 0) return; recv(sock, b, sizeof(b), 0); } }
+	// Collects the pad word of every packet that arrives during the time given
+	std::vector<uint32_t> collect(int ms) {
+		std::vector<uint32_t> pads;
+		const double end = now_ms() + ms;
+		while(now_ms() < end) {
+			fd_set r; FD_ZERO(&r); FD_SET(sock, &r);
+			timeval tv; tv.tv_sec = 0; tv.tv_usec = 20000;
+			if(select(sock + 1, &r, NULL, NULL, &tv) <= 0) continue;
+			uint8_t b[64];
+			const int n = (int)recv(sock, b, sizeof(b), 0);
+			if(n >= FRAME_SIZE) pads.push_back(get32(b));
+		}
+		return pads;
+	}
+};
+
+static int count_equal(const std::vector<uint32_t> &v, uint32_t value) { int c = 0; for(uint32_t x : v) c += (x == value); return c; }
+
+static void test_relay_end_to_end() {
+	FakeMaster master;
+	Manager manager;
+	Config cfg;
+	cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100;
+	cfg.mirror_enabled = true; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 100;
+	manager.set_config(cfg);
+	manager.start();
+	BottomMirror mirror;
+	mirror.start(&manager);
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	FakeSlave slave;
+
+	// This program alone: the master gets idle frames
+	master.flush();
+	std::vector<uint32_t> pads = master.collect(300);
+	CHECK(pads.size() > 10);
+	CHECK_EQ(count_equal(pads, 0xFFF), (int)pads.size());
+
+	// The slave introduces itself and is told to send its inputs here
+	uint8_t buf[BMP_MAX_PACKET_SIZE + 16];
+	slave.ask(1);
+	bmp_reply_t reply = {}; bool got_reply = false;
+	for(int i = 0; i < 20 && !got_reply; i++) { const int n = slave.receive(buf, sizeof(buf), 100); got_reply = (n > 0) && bmp_parse_reply(buf, n, &reply); }
+	CHECK(got_reply);
+	CHECK(reply.flags & BMP_REPLY_FLAG_RELAY);
+	CHECK(mirror.is_relaying());
+
+	// The slave holds A: the master must see A held in EVERY packet from now on (the old flicker was idle packets in between)
+	uint8_t frame[FRAME_SIZE], wire[BMP_INPUT_SIZE_MAX];
+	idle_frame(frame); put32(frame, 0xFFF & ~1u);
+	uint32_t seq = 1000;
+	size_t n = bmp_write_input(wire, seq++, frame, FRAME_SIZE);
+	sendto(slave.sock, wire, n, 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
+	std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	master.flush();
+	pads = master.collect(1200);          // ... while the slave sends nothing more: the state stays
+	CHECK(pads.size() > 50);
+	CHECK_EQ(count_equal(pads, 0xFFE), (int)pads.size());
+
+	// A late, older packet (lower sequence number) must not undo it. The stream is alive: the slave keeps sending
+	idle_frame(frame); put32(frame, 0xFFF & ~1u);
+	n = bmp_write_input(wire, seq++, frame, FRAME_SIZE);
+	sendto(slave.sock, wire, n, 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
+	idle_frame(frame);
+	n = bmp_write_input(wire, 900, frame, FRAME_SIZE);
+	sendto(slave.sock, wire, n, 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
+	std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	master.flush();
+	pads = master.collect(200);
+	CHECK_EQ(count_equal(pads, 0xFFE), (int)pads.size());
+
+	// Released
+	n = bmp_write_input(wire, seq++, frame, FRAME_SIZE);
+	sendto(slave.sock, wire, n, 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
+	std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	master.flush();
+	pads = master.collect(200);
+	CHECK_EQ(count_equal(pads, 0xFFF), (int)pads.size());
+
+	// A 3DS that is not the slave can't inject inputs
+	cfg.mirror_ip = "127.0.0.9";
+	manager.set_config(cfg);
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	idle_frame(frame); put32(frame, 0xFFF & ~1u);
+	n = bmp_write_input(wire, seq++, frame, FRAME_SIZE);
+	sendto(slave.sock, wire, n, 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
+	std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	master.flush();
+	pads = master.collect(200);
+	CHECK_EQ(count_equal(pads, 0xFFF), (int)pads.size());
+	cfg.mirror_ip = "127.0.0.1";
+	manager.set_config(cfg);
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+	// If the slave goes quiet its buttons are released, they never stay held
+	slave.ask(2);
+	for(int i = 0; i < 20; i++) { if(slave.receive(buf, sizeof(buf), 100) > 0) break; }
+	n = bmp_write_input(wire, seq++, frame, FRAME_SIZE);       // A pressed again
+	sendto(slave.sock, wire, n, 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
+	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	master.flush();
+	pads = master.collect(150);
+	CHECK(count_equal(pads, 0xFFE) > 5);
+	std::this_thread::sleep_for(std::chrono::milliseconds(REMOTE_FRAME_TIMEOUT_MS + 300));
+	master.flush();
+	pads = master.collect(200);
+	CHECK_EQ(count_equal(pads, 0xFFF), (int)pads.size());
+
+	// Without Input Redirection here there is nothing to relay to: the slave is told to send to the 3DS itself
+	cfg.enabled = false;
+	manager.set_config(cfg);
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	slave.ask(3);
+	got_reply = false;
+	for(int i = 0; i < 20 && !got_reply; i++) { const int r = slave.receive(buf, sizeof(buf), 100); got_reply = (r > 0) && bmp_parse_reply(buf, r, &reply) && (reply.nonce == 3); }
+	CHECK(got_reply);
+	CHECK(!(reply.flags & BMP_REPLY_FLAG_RELAY));
+
+	mirror.stop();
+	manager.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Lost fragments
+// ---------------------------------------------------------------------------
+
+static void test_repairs() {
+	Manager manager;
+	Config cfg;
+	cfg.mirror_enabled = true; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 1000;
+	manager.set_config(cfg);
+	BottomMirror mirror;
+	mirror.start(&manager);
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	FakeSlave slave;
+	FakeVideo video(mirror);
+	video.seed = 3;
+	int state = -1;
+	CHECK(slave.ask_state(1, state));
+
+	// Receive one picture, pretending fragments 5, 6 and 100 never arrived
+	std::vector<uint8_t> raw(BMP_FRAME_BYTES, 0);
+	std::vector<bool> seen(BMP_FRAGMENTS_PER_FRAME, false);
+	uint32_t id = 0; bool have_id = false; int got = 0; double last_fragment = 0;
+	const double end = now_ms() + 4000;
+	while((now_ms() < end) && (got < BMP_FRAGMENTS_PER_FRAME - 3)) {
+		uint8_t b[BMP_MAX_PACKET_SIZE + 16];
+		const int n = slave.receive(b, sizeof(b), 50);
+		bmp_fragment_t f; const uint8_t *pl;
+		if((n <= 0) || !bmp_parse_fragment(b, n, &f, &pl)) continue;
+		if(!have_id) { have_id = true; id = f.frame_id; }
+		if((f.index == 5) || (f.index == 6) || (f.index == 100)) continue;   // "lost"
+		if(!seen[f.index]) { seen[f.index] = true; memcpy(raw.data() + (size_t)f.index * BMP_FRAGMENT_PAYLOAD, pl, f.payload_len); got++; }
+		last_fragment = now_ms();
+	}
+	CHECK_EQ(got, BMP_FRAGMENTS_PER_FRAME - 3);
+
+	// Ask for them
+	uint8_t missing[16]; memset(missing, 0, sizeof(missing));
+	for(int i : {5, 6, 100}) missing[i >> 3] |= (1 << (i & 7));
+	uint8_t nack[BMP_NACK_SIZE];
+	bmp_write_nack(nack, id, missing);
+	const double asked = now_ms();
+	sendto(slave.sock, nack, sizeof(nack), 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
+	std::vector<int> repaired;
+	const double end2 = now_ms() + 1500;
+	while(now_ms() < end2) {
+		uint8_t b[BMP_MAX_PACKET_SIZE + 16];
+		const int n = slave.receive(b, sizeof(b), 50);
+		bmp_fragment_t f; const uint8_t *pl;
+		if((n <= 0) || !bmp_parse_fragment(b, n, &f, &pl)) continue;
+		if(f.frame_id != id) continue;                       // (the next picture may already be on its way)
+		repaired.push_back(f.index);
+		memcpy(raw.data() + (size_t)f.index * BMP_FRAGMENT_PAYLOAD, pl, f.payload_len);
+	}
+	CHECK_EQ((int)repaired.size(), 3);                       // exactly the ones asked for, nothing else
+	if(repaired.size() == 3) { CHECK_EQ(repaired[0], 5); CHECK_EQ(repaired[1], 6); CHECK_EQ(repaired[2], 100); }
+	const std::vector<uint16_t> want = video.expected(3);
+	bool same = true;
+	for(size_t i = 0; i < want.size(); i++)
+		if((raw[i * 2] != (want[i] & 0xFF)) || (raw[i * 2 + 1] != (want[i] >> 8))) { same = false; break; }
+	CHECK(same);                                              // the repaired picture is the whole picture
+	(void)asked; (void)last_fragment;
+
+	// A request about another picture does nothing
+	bmp_write_nack(nack, id + 7, missing);
+	sendto(slave.sock, nack, sizeof(nack), 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
+	uint8_t b[BMP_MAX_PACKET_SIZE + 16];
+	CHECK_EQ(slave.receive(b, sizeof(b), 300), 0);
+
+	video.run = false;
+	mirror.stop();
+}
+
+// After a picture, the next one waits a moment so the 3DS can ask for repairs first
+static void test_hold_after_picture() {
+	Manager manager;
+	Config cfg;
+	cfg.mirror_enabled = true; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 1;   // as fast as possible
+	manager.set_config(cfg);
+	BottomMirror mirror;
+	mirror.start(&manager);
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	FakeSlave slave;
+	FakeVideo video(mirror);
+	int state = -1;
+	CHECK(slave.ask_state(1, state));
+	double last_of_picture = 0, first_of_next = 0; uint32_t current = 0; bool have = false; int pictures = 0;
+	const double end = now_ms() + 2500;
+	double last_ask = now_ms();
+	while((now_ms() < end) && (pictures < 4)) {
+		if(now_ms() - last_ask > 800) { slave.ask(2); last_ask = now_ms(); }
+		uint8_t b[BMP_MAX_PACKET_SIZE + 16];
+		const int n = slave.receive(b, sizeof(b), 30);
+		bmp_fragment_t f; const uint8_t *pl;
+		if((n <= 0) || !bmp_parse_fragment(b, n, &f, &pl)) continue;
+		const double t = now_ms();
+		if(have && (f.frame_id != current)) {
+			if(pictures >= 1) { first_of_next = t; CHECK(first_of_next - last_of_picture >= BMP_REPAIR_HOLD_MS - 5); }
+			pictures++;
+		}
+		have = true; current = f.frame_id; last_of_picture = t;
+	}
+	CHECK(pictures >= 2);
+	video.run = false;
+	mirror.stop();
+}
+
 static void test_status_texts() {
 	CHECK(BottomMirror::status_text(MirrorStatus::SENDING, "1.2.3.4").find("1.2.3.4") != std::string::npos);
 	CHECK(!BottomMirror::status_text(MirrorStatus::DISABLED, "").empty());
@@ -390,9 +715,13 @@ int main() {
 	test_pixel_formats();
 	test_extract_rejects_bad_input();
 	test_config();
+	test_merge();
 	test_status_texts();
 	test_thread_and_protocol();
 	test_no_video();
+	test_repairs();
+	test_hold_after_picture();
+	test_relay_end_to_end();
 	if(failures == 0) printf("ALL BOTTOM MIRROR TESTS PASSED\n");
 	else printf("%d FAILURE(S)\n", failures);
 	return failures ? 1 : 0;

@@ -1813,6 +1813,76 @@ JoystickSnapshot Manager::select_joystick_snapshot(const JoystickSnapshot &input
 	return only;
 }
 
+static uint32_t read_le32(const uint8_t *p) {
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void write_le32(uint8_t *p, uint32_t v) {
+	p[0] = (uint8_t)(v & 0xFF);
+	p[1] = (uint8_t)((v >> 8) & 0xFF);
+	p[2] = (uint8_t)((v >> 16) & 0xFF);
+	p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+int merge_remote_frame(uint8_t local[MOTION_FRAME_SIZE], int local_size, const uint8_t *remote, int remote_size) {
+	if((remote == NULL) || (remote_size < FRAME_SIZE))
+		return local_size;
+	// Idle values of the words that are not buttons
+	const uint32_t TOUCH_IDLE = 0x02000000, CIRCLE_PAD_IDLE = 0x007FF7FF, STICK_IDLE = 0x8080;
+
+	// Buttons are 0 when pressed: pressed in either one is pressed
+	write_le32(local + 0, read_le32(local + 0) & read_le32(remote + 0));
+	// The slave's finger, circle pad and C-Stick win when they are being used
+	if(read_le32(remote + 4) != TOUCH_IDLE)
+		write_le32(local + 4, read_le32(remote + 4));
+	if(read_le32(remote + 8) != CIRCLE_PAD_IDLE)
+		write_le32(local + 8, read_le32(remote + 8));
+	{
+		const uint32_t mine = read_le32(local + 12), theirs = read_le32(remote + 12);
+		const uint32_t stick = (((theirs >> 16) & 0xFFFF) != STICK_IDLE) ? ((theirs >> 16) & 0xFFFF) : ((mine >> 16) & 0xFFFF);
+		const uint32_t ir_buttons = ((mine >> 8) & 0xFF) | ((theirs >> 8) & 0xFF); // ZR, ZL
+		write_le32(local + 12, (stick << 16) | (ir_buttons << 8) | 0x81);
+	}
+	// HOME / POWER
+	write_le32(local + 16, read_le32(local + 16) | read_le32(remote + 16));
+
+	// Motion
+	if((remote_size >= MOTION_FRAME_SIZE) && ((read_le32(remote + FRAME_SIZE + 12) & 3) != 0)) {
+		memcpy(local + FRAME_SIZE, remote + FRAME_SIZE, MOTION_EXT_SIZE);
+		return MOTION_FRAME_SIZE;
+	}
+	return local_size;
+}
+
+void Manager::set_remote_frame(const uint8_t *frame, int size) {
+	if((frame == NULL) || (size < FRAME_SIZE))
+		return;
+	{
+		std::lock_guard<std::mutex> lock(this->mtx);
+		this->remote_size = (size >= MOTION_FRAME_SIZE) ? MOTION_FRAME_SIZE : FRAME_SIZE;
+		memcpy(this->remote_frame, frame, this->remote_size);
+		this->remote_time = std::chrono::steady_clock::now();
+		this->input_dirty = true; // Send it on right away
+	}
+	this->cv.notify_one();
+}
+
+void Manager::clear_remote_frame() {
+	{
+		std::lock_guard<std::mutex> lock(this->mtx);
+		if(this->remote_size == 0)
+			return;
+		this->remote_size = 0;
+		this->input_dirty = true;
+	}
+	this->cv.notify_one();
+}
+
+bool Manager::has_remote_frame() const {
+	std::lock_guard<std::mutex> lock(this->mtx);
+	return (this->remote_size != 0) && ((std::chrono::steady_clock::now() - this->remote_time) <= std::chrono::milliseconds(REMOTE_FRAME_TIMEOUT_MS));
+}
+
 int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const MotionSnapshot &motion, const Config &cfg) {
 	// Caller holds mtx. cfg is the config with the profile of the controller in use applied.
 	if(neutral) {
@@ -1829,11 +1899,15 @@ int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const Mot
 	memcpy(this->last_frame, out, FRAME_SIZE);
 	// Old Luma3DS builds only understand the 20 bytes frame, so the motion part is only added when there is motion
 	this->last_motion_valid = cfg.motion_enabled && encode_motion(out + FRAME_SIZE, motion, cfg);
+	int size = FRAME_SIZE;
 	if(this->last_motion_valid) {
 		memcpy(this->last_motion, out + FRAME_SIZE, MOTION_EXT_SIZE);
-		return MOTION_FRAME_SIZE;
+		size = MOTION_FRAME_SIZE;
 	}
-	return FRAME_SIZE;
+	// The slave 3DS, if one is connected (the last_* copies above stay the ones of this program)
+	if((this->remote_size != 0) && ((std::chrono::steady_clock::now() - this->remote_time) <= std::chrono::milliseconds(REMOTE_FRAME_TIMEOUT_MS)))
+		size = merge_remote_frame(out, size, this->remote_frame, this->remote_size);
+	return size;
 }
 
 void Manager::thread_main() {
