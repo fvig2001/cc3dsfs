@@ -16,7 +16,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -385,7 +384,8 @@ public:
 	void set_mouse_actual_position(int x, int y);
 	// A window tells that a menu is open (true) or closed (false). While any window has a menu open, the virtual mouse
 	// cursor is not kept inside the bottom screen area, so the whole menu can be reached. Once all menus are closed,
-	// the area applies again. A window which is closing must call it with false.
+	// the area applies again. While a menu is open the window must repeat the call (at least every
+	// MOUSE_MENU_LEASE_SECONDS / 2): without a renewal the menu counts as closed after that time.
 	void set_mouse_menu_open(const void *window, bool open);
 	bool is_mouse_unbounded() const { return this->mouse_unbounded_flag.load(); }
 	// The motion data was turned off with L3 (see Config::virtual_mouse)
@@ -490,7 +490,9 @@ private:
 		int x = 0, y = 0;
 		std::chrono::steady_clock::time_point time{};
 	} actual_pointer;
-	std::set<const void*> mouse_unbounded_windows; // Windows with a menu open (protected by mouse_mtx)
+	// Windows with a menu open, and when each one said so last. A window must keep saying it: an entry which is not
+	// renewed (the window was closed or recreated meanwhile) expires, so the area can't stay off by mistake.
+	std::map<const void*, std::chrono::steady_clock::time_point> mouse_unbounded_windows; // Protected by mouse_mtx
 	std::atomic<bool> mouse_unbounded_flag{false};  // True while mouse_unbounded_windows is not empty
 	std::atomic<bool> motion_user_off{false};
 	std::atomic<bool> mouse_mode_flag{false};
