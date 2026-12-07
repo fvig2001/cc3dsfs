@@ -1274,6 +1274,14 @@ void WindowScreen::input_redirection_mirror_enabled_change() {
 	this->input_redirection_apply(config);
 }
 
+void WindowScreen::input_redirection_mirror_auto_ip_change() {
+	if(this->shared_data->ir_manager == NULL)
+		return;
+	ir::Config config = this->shared_data->ir_manager->get_config();
+	config.mirror_auto_ip = !config.mirror_auto_ip;
+	this->input_redirection_apply(config);
+}
+
 // Fine steps for short intervals, big ones for long intervals (the range is 1 to 5000 ms). The step is chosen from the
 // lower end of the move, so going up and then down again passes through the same values.
 static int next_mirror_interval(int interval, int direction) {
@@ -2303,6 +2311,9 @@ void WindowScreen::poll(bool do_everything) {
 						this->setup_input_redirection_ip_menu();
 						done = true;
 						break;
+					case IR_MENU_MIRROR_AUTO_IP:
+						this->input_redirection_mirror_auto_ip_change();
+						break;
 					case IR_MENU_MIRROR_INTERVAL_DEC:
 						this->input_redirection_mirror_interval_change(-1);
 						break;
@@ -3174,7 +3185,7 @@ void WindowScreen::prepare_menu_draws(int view_size_x, int view_size_y) {
 		case INPUT_REDIRECTION_MENU_TYPE:
 			{
 				ir::Config ir_config = (this->shared_data->ir_manager != NULL) ? this->shared_data->ir_manager->get_config() : ir::Config();
-				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip, ir_config.virtual_mouse_speed, ir_config.virtual_mouse_right_click, ir_config.mirror_enabled, ir_config.mirror_ip, ir_config.mirror_interval_ms);
+				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip, ir_config.virtual_mouse_speed, ir_config.virtual_mouse_right_click, ir_config.mirror_enabled, ir_config.mirror_ip, ir_config.mirror_auto_ip, ir_config.mirror_interval_ms);
 			}
 			break;
 		case INPUT_REDIRECTION_IP_MENU_TYPE:

@@ -464,6 +464,7 @@ private:
 	void setup_input_redirection_ip_menu(bool reset_data = true);
 	void input_redirection_enabled_change();
 	void input_redirection_mirror_enabled_change();
+	void input_redirection_mirror_auto_ip_change();
 	void input_redirection_mirror_interval_change(int direction);
 	void input_redirection_mouse_speed_change(int direction);
 	void input_redirection_mouse_right_click_change();

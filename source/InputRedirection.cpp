@@ -296,6 +296,7 @@ int save_config(const std::string &path, const Config &config) {
 	file << "send_rate_hz=" << config.send_rate_hz << std::endl;
 	file << "mirror_enabled=" << config.mirror_enabled << std::endl;
 	file << "mirror_ip=" << config.mirror_ip << std::endl;
+	file << "mirror_auto_ip=" << config.mirror_auto_ip << std::endl;
 	file << "mirror_interval_ms=" << config.mirror_interval_ms << std::endl;
 	file << "motion_enabled=" << config.motion_enabled << std::endl;
 	file << "sdl_buttons=" << config.sdl_buttons << std::endl;
@@ -350,6 +351,7 @@ SettingResult apply_config_setting(Config &config, const std::string &key, const
 	if(key == "send_rate_hz") return set_int(config.send_rate_hz, MIN_SEND_RATE_HZ, MAX_SEND_RATE_HZ);
 	if(key == "mirror_enabled") return set_bool(config.mirror_enabled);
 	if(key == "mirror_ip") { config.mirror_ip = value; return SettingResult::APPLIED; }
+	if(key == "mirror_auto_ip") return set_bool(config.mirror_auto_ip);
 	if(key == "mirror_interval_ms") return set_int(config.mirror_interval_ms, MIN_MIRROR_INTERVAL_MS, MAX_MIRROR_INTERVAL_MS);
 	if(key == "motion_enabled") return set_bool(config.motion_enabled);
 	if(key == "sdl_buttons") return set_bool(config.sdl_buttons);
@@ -842,7 +844,7 @@ std::string format_joycon_pair(const JoyconPair &pair) {
 bool is_profile_setting_allowed(const std::string &key) {
 	// The connection to the 3DS is not something that depends on the controller
 	return (key != "enabled") && (key != "ip") && (key != "send_rate_hz") && (key != "touch_enabled") &&
-		(key != "mirror_enabled") && (key != "mirror_ip") && (key != "mirror_interval_ms");
+		(key != "mirror_enabled") && (key != "mirror_ip") && (key != "mirror_auto_ip") && (key != "mirror_interval_ms");
 }
 
 static std::string trim_text(const std::string &text) {
@@ -1058,7 +1060,8 @@ void Manager::set_config(const Config &new_config) {
 	std::lock_guard<std::mutex> lock(this->mtx);
 	this->config = new_config;
 	this->config_revision++;
-	this->touch_redirect_active = new_config.enabled && new_config.touch_enabled;
+	// (Clicks on the window are only turned into touches on the 3DS if something is going to be sent)
+	this->touch_redirect_active = new_config.enabled && new_config.touch_enabled && !new_config.mirror_enabled;
 	if(!this->touch_redirect_active)
 		this->touch.pressed = false;
 }
@@ -1197,6 +1200,8 @@ std::string Manager::status_text(Status status, const std::string &ip) {
 			return "Input redirection: off";
 		case Status::NO_HOST_SET:
 			return "Input redirection: no 3DS address set";
+		case Status::PAUSED:
+			return "Input redirection: sending paused while the bottom screen mirror is on (settings kept, virtual mouse still works)";
 		case Status::SENDING:
 			return "Input redirection: sending to " + ip;
 		case Status::RETRYING:
@@ -2021,9 +2026,14 @@ void Manager::thread_main() {
 
 		last_loop = std::chrono::steady_clock::now();
 
+		// With the bottom screen mirror on, the slave 3DS is the one that sends inputs to the 3DS. Two senders would
+		// overwrite each other (each packet is the whole state), so this program stops sending, but everything else
+		// keeps running: the controller is still read, so the virtual mouse works, and no setting changes.
 		Status new_status;
 		if(!cfg.enabled)
 			new_status = Status::DISABLED;
+		else if(cfg.mirror_enabled)
+			new_status = Status::PAUSED;
 		else if(cfg.ip.empty())
 			new_status = Status::NO_HOST_SET;
 		else

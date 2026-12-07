@@ -1199,6 +1199,9 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 			std::string mirror_text;
 			if(bottom_mirror.consume_status_change(mirror_status, mirror_text))
 				UpdateOutText(out_text_data, mirror_text, mirror_text, ((mirror_status == ir::MirrorStatus::PORT_IN_USE) || (mirror_status == ir::MirrorStatus::NO_VIDEO)) ? TEXT_KIND_WARNING : TEXT_KIND_NORMAL);
+			std::string mirror_notice;
+			if(bottom_mirror.consume_notice(mirror_notice))
+				UpdateOutText(out_text_data, mirror_notice, mirror_notice, TEXT_KIND_NORMAL);
 			// The slave 3DS sends its inputs here and they are merged with the ones of this program
 			static bool slave_inputs_merged = false;
 			const bool relaying = bottom_mirror.is_relaying();

@@ -50,9 +50,15 @@ static const InputRedirectionMenuOptionInfo mirror_ip_option = {
 .out_action = IR_MENU_MIRROR_IP,
 .is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
 
+// The first 3DS that connects while there is no slave becomes the slave: its address is written to the setting above
+static const InputRedirectionMenuOptionInfo mirror_auto_ip_option = {
+.base_name = "Disable Auto Slave IP", .false_name = "Enable Auto Slave IP", .is_selectable = true,
+.out_action = IR_MENU_MIRROR_AUTO_IP,
+.is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
+
 // Milliseconds between two pictures (1 to 5000)
 static const InputRedirectionMenuOptionInfo mirror_interval_option = {
-.base_name = "Bottom Image Send Time (ms)", .false_name = "", .is_selectable = true,
+.base_name = "Sending Time", .false_name = "", .is_selectable = true,
 .out_action = IR_MENU_MIRROR_INTERVAL_DEC,
 .is_inc = true, .dec_str = "-", .inc_str = "+", .inc_out_action = IR_MENU_MIRROR_INTERVAL_INC};
 
@@ -63,6 +69,7 @@ static const InputRedirectionMenuOptionInfo* pollable_options[] = {
 &mouse_right_click_option,
 &mirror_toggle_option,
 &mirror_ip_option,
+&mirror_auto_ip_option,
 &mirror_interval_option,
 };
 
@@ -136,7 +143,7 @@ std::string InputRedirectionMenu::get_string_option(int index, int action) {
 	return pollable_options[this->options_indexes[index]]->base_name;
 }
 
-void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, bool mirror_enabled, const std::string &mirror_ip, int mirror_interval_ms) {
+void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, bool mirror_enabled, const std::string &mirror_ip, bool mirror_auto_ip, int mirror_interval_ms) {
 	int num_pages = this->get_num_pages();
 	if(this->future_data.page >= num_pages)
 		this->future_data.page = num_pages - 1;
@@ -165,6 +172,9 @@ void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, i
 				break;
 			case IR_MENU_MIRROR_IP:
 				this->labels[index]->setText(this->setTextOptionString(real_index, mirror_ip.empty() ? "Not set" : mirror_ip));
+				break;
+			case IR_MENU_MIRROR_AUTO_IP:
+				this->labels[index]->setText(this->setTextOptionBool(real_index, mirror_auto_ip));
 				break;
 			case IR_MENU_MIRROR_INTERVAL_DEC:
 				this->labels[index]->setText(this->setTextOptionInt(real_index, mirror_interval_ms));

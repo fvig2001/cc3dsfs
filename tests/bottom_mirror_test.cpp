@@ -332,7 +332,9 @@ static void test_thread_and_protocol() {
 	}
 	CHECK(mirror.get_status() == MirrorStatus::SENDING);
 
-	// Another machine than the slave is told so, and gets nothing
+	// Another machine than the slave is told so, and gets nothing (taking over a slave that never connected is
+	// what the automatic slave address does, so it is off here: test_auto_slave covers it)
+	cfg.mirror_auto_ip = false;
 	cfg.mirror_ip = "127.0.0.9";
 	manager.set_config(cfg);
 	std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -500,7 +502,7 @@ static void test_relay_end_to_end() {
 	Manager manager;
 	Config cfg;
 	cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100;
-	cfg.mirror_enabled = true; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 100;
+	cfg.mirror_enabled = false; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 100;   // (mirror off: see test_paused_while_mirror_on)
 	manager.set_config(cfg);
 	manager.start();
 	BottomMirror mirror;
@@ -521,6 +523,7 @@ static void test_relay_end_to_end() {
 	for(int i = 0; i < 20 && !got_reply; i++) { const int n = slave.receive(buf, sizeof(buf), 100); got_reply = (n > 0) && bmp_parse_reply(buf, n, &reply); }
 	CHECK(got_reply);
 	CHECK(reply.flags & BMP_REPLY_FLAG_RELAY);
+	for(int i = 0; i < 100 && !mirror.is_relaying(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));   // (the flag follows the reply)
 	CHECK(mirror.is_relaying());
 
 	// The slave holds A: the master must see A held in EVERY packet from now on (the old flicker was idle packets in between)
@@ -704,6 +707,178 @@ static void test_hold_after_picture() {
 	mirror.stop();
 }
 
+// With the mirror on, this program sends no inputs (the slave 3DS does), but keeps reading its sources and keeps its settings
+static void test_paused_while_mirror_on() {
+	FakeMaster master;
+	Manager manager;
+	std::atomic<int> polls{0};
+	manager.set_motion_source([&polls]() { polls++; return MotionSnapshot(); }, []() {});
+	Config cfg;
+	cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100; cfg.motion_enabled = true; cfg.touch_enabled = true;
+	cfg.mirror_enabled = false; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 100;
+	manager.set_config(cfg);
+	manager.start();
+	BottomMirror mirror;
+	mirror.start(&manager);
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+	master.flush();
+	std::vector<uint32_t> pads = master.collect(300);
+	CHECK(pads.size() > 10);                        // sending as usual
+	CHECK(manager.get_status() == Status::SENDING);
+	CHECK(manager.is_touch_redirect_active());
+
+	cfg.mirror_enabled = true;
+	manager.set_config(cfg);
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));   // (one idle frame may still go out to let go of buttons)
+	master.flush();
+	pads = master.collect(500);
+	CHECK_EQ((int)pads.size(), 0);                  // nothing is sent any more
+	CHECK(manager.get_status() == Status::PAUSED);
+	CHECK(manager.get_config().enabled);            // the setting is untouched
+	CHECK(manager.get_config().ip == "127.0.0.1");
+	CHECK(!manager.is_touch_redirect_active());     // clicks on the window aren't swallowed as touches for nothing
+	const int before = polls.load();
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	CHECK(polls.load() > before + 5);               // the controller is still read: the virtual mouse keeps working
+	CHECK(!Manager::status_text(Status::PAUSED, "").empty());
+
+	// The slave is told to send to the 3DS itself, not here
+	FakeSlave slave;
+	slave.ask(1);
+	uint8_t buf[BMP_MAX_PACKET_SIZE + 16]; bmp_reply_t reply = {}; bool got = false;
+	for(int i = 0; i < 20 && !got; i++) { const int n = slave.receive(buf, sizeof(buf), 100); got = (n > 0) && bmp_parse_reply(buf, n, &reply); }
+	CHECK(got);
+	CHECK(!(reply.flags & BMP_REPLY_FLAG_RELAY));
+	CHECK(!mirror.is_relaying());
+
+	cfg.mirror_enabled = false;
+	manager.set_config(cfg);
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	master.flush();
+	pads = master.collect(300);
+	CHECK(pads.size() > 10);                        // and it all resumes
+	CHECK(manager.get_status() == Status::SENDING);
+
+	mirror.stop();
+	manager.stop();
+}
+
+// A 3DS that connects while there is no slave becomes the slave
+static void test_auto_slave() {
+	Manager manager;
+	Config cfg;
+	cfg.mirror_enabled = true; cfg.mirror_ip = ""; cfg.mirror_interval_ms = 100;
+	manager.set_config(cfg);
+	const std::string path = "/tmp/bottom_mirror_auto_slave.cfg";
+	manager.set_autosave_path(path);
+	BottomMirror mirror;
+	mirror.start(&manager);
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+	FakeSlave first("127.0.0.1");
+	int state = -1;
+	CHECK(first.ask_state(1, state));
+	CHECK_EQ(state, BMP_STATE_SENDING);             // accepted at once
+	CHECK(manager.get_config().mirror_ip == "127.0.0.1");
+	std::string text;
+	CHECK(mirror.consume_notice(text));
+	CHECK(text.find("127.0.0.1") != std::string::npos);
+	CHECK(!mirror.consume_notice(text));
+	Config saved; CHECK_EQ(load_config(path, saved), 0);
+	CHECK(saved.mirror_ip == "127.0.0.1");          // and it is saved
+
+	// Another 3DS can't take the place while the first one is connected
+	FakeSlave second("127.0.0.2");
+	CHECK(second.ask_state(2, state));
+	CHECK_EQ(state, BMP_STATE_IP_MISMATCH);
+	CHECK(manager.get_config().mirror_ip == "127.0.0.1");
+	CHECK(first.ask_state(3, state)); CHECK_EQ(state, BMP_STATE_SENDING);
+
+	// ... until the first one has gone
+	std::this_thread::sleep_for(std::chrono::milliseconds(BMP_CONNECTED_TIMEOUT_MS + 300));
+	CHECK(second.ask_state(4, state));
+	CHECK_EQ(state, BMP_STATE_SENDING);
+	CHECK(manager.get_config().mirror_ip == "127.0.0.2");
+	CHECK(mirror.consume_notice(text));
+	CHECK(first.ask_state(5, state) == true && state == BMP_STATE_IP_MISMATCH);   // the old one is a stranger now
+
+	// Switched off: nothing is taken
+	cfg = manager.get_config();
+	cfg.mirror_auto_ip = false; cfg.mirror_ip = "";
+	manager.set_config(cfg);
+	std::this_thread::sleep_for(std::chrono::milliseconds(BMP_CONNECTED_TIMEOUT_MS + 300));
+	CHECK(first.ask_state(6, state)); CHECK_EQ(state, BMP_STATE_IP_MISMATCH);
+	CHECK(manager.get_config().mirror_ip.empty());
+
+	// The mirror off: nothing is taken either
+	cfg.mirror_auto_ip = true; cfg.mirror_enabled = false;
+	manager.set_config(cfg);
+	CHECK(first.ask_state(7, state)); CHECK_EQ(state, BMP_STATE_DISABLED);
+	CHECK(manager.get_config().mirror_ip.empty());
+
+	// The setting is kept in the file
+	cfg.mirror_auto_ip = false;
+	CHECK_EQ(save_config(path, cfg), 0);
+	Config again; CHECK_EQ(load_config(path, again), 0);
+	CHECK(!again.mirror_auto_ip);
+	CHECK(!is_profile_setting_allowed("mirror_auto_ip"));
+	remove(path.c_str());
+	mirror.stop();
+}
+
+// The sender slows down when the 3DS keeps asking for fragments again, and speeds up when it doesn't
+static void test_pacing_adapts() {
+	Manager manager;
+	Config cfg;
+	cfg.mirror_enabled = true; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 1;
+	manager.set_config(cfg);
+	BottomMirror mirror;
+	mirror.start(&manager);
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	FakeSlave slave;
+	FakeVideo video(mirror);
+	int state = -1;
+	CHECK(slave.ask_state(1, state));
+	const int start = mirror.get_burst_period_us();
+	CHECK_EQ(start, 3000);
+
+	double last_ask = now_ms();
+	auto one_picture = [&](bool complain) {
+		uint32_t id = 0; bool have = false; int got = 0;
+		const double end = now_ms() + 8000;
+		while(now_ms() < end && got < BMP_FRAGMENTS_PER_FRAME) {
+			if(now_ms() - last_ask > 700) { slave.ask(9); last_ask = now_ms(); }
+			uint8_t b[BMP_MAX_PACKET_SIZE + 16];
+			const int n = slave.receive(b, sizeof(b), 30);
+			bmp_fragment_t f; const uint8_t *pl;
+			if((n <= 0) || !bmp_parse_fragment(b, n, &f, &pl)) continue;
+			if(!have) { have = true; id = f.frame_id; }
+			if(f.frame_id == id) got++;
+		}
+		if(complain && have) {                       // "40 fragments never arrived"
+			uint8_t missing[16]; memset(missing, 0, sizeof(missing));
+			for(int i = 10; i < 50; i++) missing[i >> 3] |= (1 << (i & 7));
+			uint8_t nack[BMP_NACK_SIZE]; bmp_write_nack(nack, id, missing);
+			sendto(slave.sock, nack, sizeof(nack), 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
+			// take the repair
+			int repaired = 0; const double end2 = now_ms() + 3000;
+			while(now_ms() < end2 && repaired < 40) { uint8_t b[BMP_MAX_PACKET_SIZE + 16]; const int n = slave.receive(b, sizeof(b), 30); bmp_fragment_t f; const uint8_t *pl; if((n > 0) && bmp_parse_fragment(b, n, &f, &pl) && f.frame_id == id) repaired++; }
+		}
+	};
+	one_picture(true);    // first picture: complains
+	one_picture(true);    // the second is sent a little slower and complains too
+	one_picture(false);   // the third is slower still (it follows two complaints)
+	const int slowed = mirror.get_burst_period_us();
+	CHECK(slowed > start);
+	CHECK(slowed <= 15000);
+	for(int i = 0; i < 3; i++) one_picture(false);
+	CHECK(mirror.get_burst_period_us() < slowed);   // whole pictures: back towards the normal speed
+	CHECK(mirror.get_burst_period_us() >= 3000);
+	video.run = false;
+	mirror.stop();
+}
+
 static void test_status_texts() {
 	CHECK(BottomMirror::status_text(MirrorStatus::SENDING, "1.2.3.4").find("1.2.3.4") != std::string::npos);
 	CHECK(!BottomMirror::status_text(MirrorStatus::DISABLED, "").empty());
@@ -722,6 +897,9 @@ int main() {
 	test_repairs();
 	test_hold_after_picture();
 	test_relay_end_to_end();
+	test_paused_while_mirror_on();
+	test_auto_slave();
+	test_pacing_adapts();
 	if(failures == 0) printf("ALL BOTTOM MIRROR TESTS PASSED\n");
 	else printf("%d FAILURE(S)\n", failures);
 	return failures ? 1 : 0;

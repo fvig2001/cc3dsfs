@@ -19,6 +19,7 @@ enum InputRedirectionMenuOutAction{
 	IR_MENU_MOUSE_RIGHT_CLICK,
 	IR_MENU_MIRROR_TOGGLE,
 	IR_MENU_MIRROR_IP,
+	IR_MENU_MIRROR_AUTO_IP,
 	IR_MENU_MIRROR_INTERVAL_DEC,
 	IR_MENU_MIRROR_INTERVAL_INC,
 };
@@ -28,7 +29,7 @@ class InputRedirectionMenu : public OptionSelectionMenu {
 public:
 	InputRedirectionMenu(TextRectanglePool* text_pool);
 	~InputRedirectionMenu();
-	void prepare(float scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, bool mirror_enabled, const std::string &mirror_ip, int mirror_interval_ms);
+	void prepare(float scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, bool mirror_enabled, const std::string &mirror_ip, bool mirror_auto_ip, int mirror_interval_ms);
 	void insert_data();
 	InputRedirectionMenuOutAction selected_index = InputRedirectionMenuOutAction::IR_MENU_NO_ACTION;
 	void reset_output_option();

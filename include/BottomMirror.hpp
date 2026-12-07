@@ -75,6 +75,11 @@ public:
 	MirrorStatus get_status() const;
 	// True while the inputs of the slave 3DS are being merged into the ones that are sent
 	bool is_relaying() const;
+	// Something worth telling the user (a 3DS became the slave): returns true once per message
+	bool consume_notice(std::string &text);
+	// Time between two groups of fragments, in microseconds. It grows when the 3DS keeps asking for fragments again (the
+	// link can't take that speed) and shrinks back when it stops.
+	int get_burst_period_us() const { return this->burst_period_us.load(); }
 	// Returns true (once) if the status changed since the last call, and fills in the new text.
 	bool consume_status_change(MirrorStatus &new_status, std::string &text);
 	static std::string status_text(MirrorStatus status, const std::string &ip);
@@ -88,6 +93,7 @@ private:
 	std::thread sender;
 	std::atomic<bool> running{false};
 	std::atomic<bool> frame_wanted{false};
+	std::atomic<int> burst_period_us{3000};
 	std::atomic<long long> shared_socket{-1}; // The socket of the listening thread, also used by the sending thread
 
 	mutable std::mutex mtx;
@@ -107,6 +113,7 @@ private:
 	uint16_t peer_port_be = 0;
 	std::chrono::steady_clock::time_point hold_until{}; // No new picture before this: the 3DS may still ask for repairs
 	bool relaying = false;
+	std::string notice;
 	MirrorStatus status = MirrorStatus::DISABLED;
 	MirrorStatus last_reported_status = MirrorStatus::DISABLED;
 	std::string status_ip;

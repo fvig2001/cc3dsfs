@@ -145,6 +145,8 @@ struct Config {
 	// It works with the bottom screen hidden too. mirror_ip is the address of that slave 3DS.
 	bool mirror_enabled = false;
 	std::string mirror_ip;
+	// The first 3DS that connects while no slave is connected becomes the slave: mirror_ip is set to its address (and saved)
+	bool mirror_auto_ip = true;
 	int mirror_interval_ms = DEFAULT_MIRROR_INTERVAL_MS;
 	float gyro_counts_per_dps = 14.375f; // 3DS raw gyro units per degree per second
 	float accel_counts_per_g = 512.0f;   // 3DS raw accelerometer units per g
@@ -365,6 +367,8 @@ private:
 enum class Status {
 	DISABLED,   // Turned off in the settings
 	NO_HOST_SET, // Enabled, but no IP/host was set
+	PAUSED,     // Enabled, but the bottom screen mirror is on: the slave 3DS sends its inputs, so this program sends none.
+	            // The sources are still read (the virtual mouse keeps working) and all settings are kept.
 	SENDING,    // Packets are leaving this machine. UDP gives no confirmation that the 3DS got them.
 	RETRYING    // The socket/address failed. Trying to open it again.
 };
