@@ -141,8 +141,9 @@ struct Config {
 	int virtual_mouse_update_hz = 60;
 	// Bottom screen mirror (see BottomMirror.hpp): sends the picture of the bottom screen to a second 3DS (the
 	// "3DS slave console") running the Input Redirection Client, so its user can see where to touch.
-	// It works with the bottom screen hidden too. mirror_ip is the address of that slave 3DS.
-	bool mirror_enabled = false;
+	// It works with the bottom screen hidden too. There is no switch for it here: it is on while a slave 3DS is
+	// connected (the 3DS decides), and the input redirection of this program pauses meanwhile.
+	// mirror_ip is the address of that slave 3DS.
 	std::string mirror_ip;
 	// The first 3DS that connects while no slave is connected becomes the slave: mirror_ip is set to its address (and saved)
 	bool mirror_auto_ip = true;
@@ -236,18 +237,6 @@ void encode_frame(uint8_t out[FRAME_SIZE], const RawState &raw, const TouchState
 // Returns false (and writes nothing) if the sample has no valid data.
 bool encode_motion(uint8_t out[MOTION_EXT_SIZE], const MotionSnapshot &motion, const Config &config);
 
-// Inputs of a slave 3DS (see BottomMirror.hpp) that are sent along with the ones of this program. Every frame holds
-// the whole state and the 3DS applies whichever arrives last, so two senders would overwrite each other: instead the
-// slave 3DS gives its frames to this program, and they are merged into the frames that are sent.
-// Both are frames as sent to the 3DS (FRAME_SIZE or MOTION_FRAME_SIZE bytes). Returns the size of the merged one in
-// local, which is FRAME_SIZE or MOTION_FRAME_SIZE:
-//  - buttons: pressed in either one; HOME/POWER: in either one;
-//  - touch screen, circle pad, C-Stick: the slave's if it is being used, else the local one;
-//  - ZL/ZR: in either one;
-//  - motion: the slave's if it sends some, else the local one.
-int merge_remote_frame(uint8_t local[MOTION_FRAME_SIZE], int local_size, const uint8_t *remote, int remote_size);
-// How long the inputs of the slave 3DS count after the last packet from it
-constexpr int REMOTE_FRAME_TIMEOUT_MS = 2000;
 
 // ---- IPv4 helpers, used by the settings menu ----
 // Strict dotted-quad parsing: exactly 4 numbers of 1-3 digits, each 0-255, nothing else
@@ -431,13 +420,13 @@ public:
 	bool get_last_motion(uint8_t out[MOTION_EXT_SIZE]) const;
 	// Coordinates are in 3DS bottom screen pixels (0-319, 0-239).
 	void set_touch(int x, int y);
-	// Frame of the slave 3DS to merge into the ones that are sent (see merge_remote_frame). Thread safe.
-	// It stays in effect until another one arrives, clear_remote_frame() is called or REMOTE_FRAME_TIMEOUT_MS pass.
-	void set_remote_frame(const uint8_t *frame, int size);
-	void clear_remote_frame();
-	bool has_remote_frame() const;
 	void release_touch();
-	bool is_touch_redirect_active() const; // enabled && touch_enabled
+	bool is_touch_redirect_active() const; // enabled && touch_enabled && no slave 3DS connected
+	// While a slave 3DS is connected it is the one that sends inputs to the 3DS, so this program must not (every frame
+	// holds the whole state, the 3DS applies whichever arrives last: two senders overwrite each other). Sending pauses;
+	// the controllers are still read (virtual mouse) and no setting changes. Called by BottomMirror. Thread safe.
+	void set_slave_pause(bool paused);
+	bool is_slave_pause() const;
 	void set_interface_button(int bit, bool pressed);
 
 	Status get_status() const;
@@ -464,9 +453,7 @@ private:
 	uint8_t last_motion[MOTION_EXT_SIZE] = {};
 	bool last_motion_valid = false;
 	bool input_dirty = false; // Something changed: send now instead of waiting for the next tick
-	uint8_t remote_frame[MOTION_FRAME_SIZE] = {};
-	int remote_size = 0; // 0: none
-	std::chrono::steady_clock::time_point remote_time{};
+	std::atomic<bool> slave_pause{false};
 	std::function<MotionSnapshot()> motion_poll;
 	std::function<void()> motion_close;
 	std::function<void(bool, bool)> motion_configure;

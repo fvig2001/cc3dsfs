@@ -314,21 +314,14 @@ MirrorStatus BottomMirror::get_status() const {
 	return this->status;
 }
 
-bool BottomMirror::is_relaying() const {
-	std::lock_guard<std::mutex> lock(this->mtx);
-	return this->relaying;
-}
-
 std::string BottomMirror::status_text(MirrorStatus status, const std::string &ip) {
 	switch(status) {
-		case MirrorStatus::DISABLED:
-			return "Bottom screen mirror: off";
 		case MirrorStatus::NO_HOST_SET:
-			return "Bottom screen mirror: no slave 3DS address set";
+			return "Bottom screen mirror: no slave 3DS address set and the automatic one is off";
 		case MirrorStatus::WAITING:
-			return "Bottom screen mirror: waiting for the 3DS at " + ip;
+			return "Bottom screen mirror: no slave 3DS connected";
 		case MirrorStatus::SENDING:
-			return "Bottom screen mirror: sending to " + ip;
+			return "Bottom screen mirror: slave 3DS " + ip + " connected, sending its picture";
 		case MirrorStatus::NO_VIDEO:
 			return "Bottom screen mirror: " + ip + " is connected, but there is no 3DS video to send";
 		case MirrorStatus::PORT_IN_USE:
@@ -419,10 +412,7 @@ void BottomMirror::thread_main() {
 	memset(&peer, 0, sizeof(peer));
 	mirror_clock::time_point last_request{};
 
-	bool have_sequence = false;
-	uint32_t last_sequence = 0;
-	mirror_clock::time_point last_input_accepted{};
-	bool relaying_now = false;
+	bool slave_paused_input = false; // What this thread last told the manager
 
 	mirror_clock::time_point next_due = mirror_clock::now();
 	mirror_clock::time_point wanted_since{};
@@ -433,7 +423,7 @@ void BottomMirror::thread_main() {
 		Config cfg = this->manager->get_config();
 		const auto now = mirror_clock::now();
 
-		// The socket is always open (a 3DS asks whether the picture is wanted even while it is off here)
+		// The socket is always open: a 3DS can connect at any time
 		if((sock == MIRROR_INVALID_SOCK) && (now >= next_bind_try)) {
 			sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 			bool ok = (sock != MIRROR_INVALID_SOCK);
@@ -463,7 +453,6 @@ void BottomMirror::thread_main() {
 				resolved_host = cfg.mirror_ip;
 				slave_valid = resolve_slave(resolved_host, slave_address);
 				have_request = false; // Another 3DS now: it has to introduce itself again
-				have_sequence = false;
 			}
 		};
 		refresh_slave();
@@ -472,7 +461,7 @@ void BottomMirror::thread_main() {
 		int timeout_ms = 50;
 		if(this->frame_wanted.load())
 			timeout_ms = 2;
-		else if(cfg.mirror_enabled && have_request && (next_due > now))
+		else if(have_request && (next_due > now))
 			timeout_ms = (int)std::max<long long>(1, std::min<long long>(50, std::chrono::duration_cast<std::chrono::milliseconds>(next_due - now).count()));
 
 		if(sock != MIRROR_INVALID_SOCK) {
@@ -503,7 +492,7 @@ void BottomMirror::thread_main() {
 					bool is_slave = slave_valid && (from.sin_addr.s_addr == slave_address);
 					// A 3DS that asks while no slave is connected becomes the slave: its address goes into the setting. One
 					// that is connected keeps its place, so several 3DS units can't take it from each other by turns.
-					if((!is_slave) && (type == BMP_TYPE_REQUEST) && cfg.mirror_enabled && cfg.mirror_auto_ip) {
+					if((!is_slave) && (type == BMP_TYPE_REQUEST) && cfg.mirror_auto_ip) {
 						const bool current_active = slave_valid && have_request && ((mirror_clock::now() - last_request) <= std::chrono::milliseconds(BMP_CONNECTED_TIMEOUT_MS));
 						char text[INET_ADDRSTRLEN] = {0};
 						if((!current_active) && (inet_ntop(AF_INET, &from.sin_addr, text, sizeof(text)) != NULL)) {
@@ -515,30 +504,22 @@ void BottomMirror::thread_main() {
 							slave_valid = true;
 							slave_address = from.sin_addr.s_addr;
 							have_request = false;
-							have_sequence = false;
 							is_slave = true;
 							std::lock_guard<std::mutex> lock(this->mtx);
 							this->notice = std::string("3DS ") + text + " connected: it is now the slave 3DS";
 						}
 					}
-					// Inputs are only taken from the slave 3DS, and only if they have somewhere to go. With the mirror on,
-					// this program sends no inputs (see Status::PAUSED): the slave then sends to the 3DS itself.
-					const bool can_relay = is_slave && cfg.enabled && !cfg.mirror_enabled && !cfg.ip.empty();
-					uint32_t nonce, sequence, nack_frame;
+					uint32_t nonce, nack_frame;
 					uint8_t missing[16];
-					const uint8_t *input_frame;
-					size_t input_size;
 					if((type == BMP_TYPE_REQUEST) && bmp_parse_request(buffer, (size_t)received, &nonce)) {
 						bmp_reply_t reply;
 						reply.nonce = nonce;
-						reply.flags = can_relay ? BMP_REPLY_FLAG_RELAY : 0;
+						reply.flags = 0;
 						reply.interval_ms = (uint16_t)std::min(std::max(cfg.mirror_interval_ms, MIN_MIRROR_INTERVAL_MS), MAX_MIRROR_INTERVAL_MS);
 						reply.width = BMP_WIDTH;
 						reply.height = BMP_HEIGHT;
 						const bool no_video = this->frame_wanted.load() && (mirror_clock::now() - wanted_since > NO_VIDEO_AFTER);
-						if(!cfg.mirror_enabled)
-							reply.state = BMP_STATE_DISABLED;
-						else if(!is_slave)
+						if(!is_slave)
 							reply.state = BMP_STATE_IP_MISMATCH;
 						else if(no_video)
 							reply.state = BMP_STATE_NO_VIDEO;
@@ -553,16 +534,9 @@ void BottomMirror::thread_main() {
 							last_request = mirror_clock::now();
 						}
 					}
-					else if((type == BMP_TYPE_INPUT) && can_relay && bmp_parse_input(buffer, (size_t)received, &sequence, &input_frame, &input_size)) {
-						const auto t = mirror_clock::now();
-						// Datagrams can arrive out of order: an older one must not undo a newer one
-						const bool newer = (!have_sequence) || ((int32_t)(sequence - last_sequence) > 0) || (t - last_input_accepted > std::chrono::seconds(1));
-						if(newer) {
-							have_sequence = true;
-							last_sequence = sequence;
-							last_input_accepted = t;
-							this->manager->set_remote_frame(input_frame, (int)input_size);
-						}
+					else if((type == BMP_TYPE_BYE) && is_slave && bmp_parse_bye(buffer, (size_t)received, &nonce)) {
+						// The slave is done: this program takes its inputs back at once
+						have_request = false;
 					}
 					else if((type == BMP_TYPE_NACK) && is_slave && bmp_parse_nack(buffer, (size_t)received, &nack_frame, missing)) {
 						std::lock_guard<std::mutex> lock(this->mtx);
@@ -598,13 +572,13 @@ void BottomMirror::thread_main() {
 		// Is a 3DS connected? It is while it keeps asking
 		const auto after = mirror_clock::now();
 		const bool asked_recently = slave_valid && have_request && ((after - last_request) <= std::chrono::milliseconds(BMP_CONNECTED_TIMEOUT_MS));
-		const bool connected = cfg.mirror_enabled && asked_recently;
+		const bool connected = asked_recently;
 
-		// The inputs of a 3DS that went away must not stay pressed
-		const bool relaying_should = asked_recently && cfg.enabled && !cfg.mirror_enabled && !cfg.ip.empty();
-		if(relaying_now && !relaying_should)
-			this->manager->clear_remote_frame();
-		relaying_now = relaying_should;
+		// While a slave 3DS is connected it sends the inputs to the controlled 3DS, so this program must not
+		if(connected != slave_paused_input) {
+			slave_paused_input = connected;
+			this->manager->set_slave_pause(connected);
+		}
 
 		bool no_video = false;
 		if(connected) {
@@ -645,11 +619,9 @@ void BottomMirror::thread_main() {
 		}
 
 		MirrorStatus new_status;
-		if(!cfg.mirror_enabled)
-			new_status = MirrorStatus::DISABLED;
-		else if(port_in_use)
+		if(port_in_use)
 			new_status = MirrorStatus::PORT_IN_USE;
-		else if(!slave_valid)
+		else if(!slave_valid && !cfg.mirror_auto_ip)
 			new_status = MirrorStatus::NO_HOST_SET;
 		else if(!connected)
 			new_status = MirrorStatus::WAITING;
@@ -661,14 +633,13 @@ void BottomMirror::thread_main() {
 			std::lock_guard<std::mutex> lock(this->mtx);
 			this->status = new_status;
 			this->status_ip = cfg.mirror_ip;
-			this->relaying = relaying_now;
 		}
 	}
 
 	this->frame_wanted = false;
 	this->shared_socket = (long long)MIRROR_INVALID_SOCK;
-	if(relaying_now)
-		this->manager->clear_remote_frame();
+	if(slave_paused_input)
+		this->manager->set_slave_pause(false); // (this program takes its inputs back when it stops)
 	this->send_cv.notify_all();
 	if(sock != MIRROR_INVALID_SOCK) {
 		// Give the sender thread a moment to leave a send in progress

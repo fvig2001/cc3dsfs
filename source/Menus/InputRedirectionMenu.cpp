@@ -38,12 +38,8 @@ static const InputRedirectionMenuOptionInfo mouse_right_click_option = {
 .out_action = IR_MENU_MOUSE_RIGHT_CLICK,
 .is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
 
-// Bottom screen mirror: sends the picture of the bottom screen to a second 3DS ("slave" console)
-static const InputRedirectionMenuOptionInfo mirror_toggle_option = {
-.base_name = "Disable Bottom Screen Mirror", .false_name = "Enable Bottom Screen Mirror", .is_selectable = true,
-.out_action = IR_MENU_MIRROR_TOGGLE,
-.is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
-
+// Bottom screen mirror: sends the picture of the bottom screen to a second 3DS (the "slave"). There is no switch here: it is
+// on while that 3DS is connected, and the input redirection of this program pauses meanwhile.
 // The address of the slave 3DS is appended to this name when drawing it
 static const InputRedirectionMenuOptionInfo mirror_ip_option = {
 .base_name = "3DS Slave IP Address", .false_name = "", .is_selectable = true,
@@ -67,7 +63,6 @@ static const InputRedirectionMenuOptionInfo* pollable_options[] = {
 &ip_address_option,
 &mouse_speed_option,
 &mouse_right_click_option,
-&mirror_toggle_option,
 &mirror_ip_option,
 &mirror_auto_ip_option,
 &mirror_interval_option,
@@ -143,7 +138,7 @@ std::string InputRedirectionMenu::get_string_option(int index, int action) {
 	return pollable_options[this->options_indexes[index]]->base_name;
 }
 
-void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, bool mirror_enabled, const std::string &mirror_ip, bool mirror_auto_ip, int mirror_interval_ms) {
+void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, const std::string &mirror_ip, bool mirror_auto_ip, int mirror_interval_ms) {
 	int num_pages = this->get_num_pages();
 	if(this->future_data.page >= num_pages)
 		this->future_data.page = num_pages - 1;
@@ -166,9 +161,6 @@ void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, i
 				break;
 			case IR_MENU_MOUSE_RIGHT_CLICK:
 				this->labels[index]->setText(this->setTextOptionBool(real_index, mouse_right_click));
-				break;
-			case IR_MENU_MIRROR_TOGGLE:
-				this->labels[index]->setText(this->setTextOptionBool(real_index, mirror_enabled));
 				break;
 			case IR_MENU_MIRROR_IP:
 				this->labels[index]->setText(this->setTextOptionString(real_index, mirror_ip.empty() ? "Not set" : mirror_ip));

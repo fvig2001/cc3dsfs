@@ -1266,14 +1266,6 @@ void WindowScreen::input_redirection_ip_octet_change(int octet, int delta) {
 	this->input_redirection_apply(config);
 }
 
-void WindowScreen::input_redirection_mirror_enabled_change() {
-	if(this->shared_data->ir_manager == NULL)
-		return;
-	ir::Config config = this->shared_data->ir_manager->get_config();
-	config.mirror_enabled = !config.mirror_enabled;
-	this->input_redirection_apply(config);
-}
-
 void WindowScreen::input_redirection_mirror_auto_ip_change() {
 	if(this->shared_data->ir_manager == NULL)
 		return;
@@ -2303,9 +2295,6 @@ void WindowScreen::poll(bool do_everything) {
 						this->setup_input_redirection_ip_menu();
 						done = true;
 						break;
-					case IR_MENU_MIRROR_TOGGLE:
-						this->input_redirection_mirror_enabled_change();
-						break;
 					case IR_MENU_MIRROR_IP:
 						this->ir_ip_menu_for_mirror = true;
 						this->setup_input_redirection_ip_menu();
@@ -3185,7 +3174,7 @@ void WindowScreen::prepare_menu_draws(int view_size_x, int view_size_y) {
 		case INPUT_REDIRECTION_MENU_TYPE:
 			{
 				ir::Config ir_config = (this->shared_data->ir_manager != NULL) ? this->shared_data->ir_manager->get_config() : ir::Config();
-				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip, ir_config.virtual_mouse_speed, ir_config.virtual_mouse_right_click, ir_config.mirror_enabled, ir_config.mirror_ip, ir_config.mirror_auto_ip, ir_config.mirror_interval_ms);
+				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip, ir_config.virtual_mouse_speed, ir_config.virtual_mouse_right_click, ir_config.mirror_ip, ir_config.mirror_auto_ip, ir_config.mirror_interval_ms);
 			}
 			break;
 		case INPUT_REDIRECTION_IP_MENU_TYPE:

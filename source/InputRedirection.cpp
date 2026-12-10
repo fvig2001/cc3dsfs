@@ -294,7 +294,6 @@ int save_config(const std::string &path, const Config &config) {
 	file << "right_x_axis=" << config.right_x_axis << std::endl;
 	file << "right_y_axis=" << config.right_y_axis << std::endl;
 	file << "send_rate_hz=" << config.send_rate_hz << std::endl;
-	file << "mirror_enabled=" << config.mirror_enabled << std::endl;
 	file << "mirror_ip=" << config.mirror_ip << std::endl;
 	file << "mirror_auto_ip=" << config.mirror_auto_ip << std::endl;
 	file << "mirror_interval_ms=" << config.mirror_interval_ms << std::endl;
@@ -349,7 +348,7 @@ SettingResult apply_config_setting(Config &config, const std::string &key, const
 	if(key == "right_x_axis") return set_int(config.right_x_axis, 0, NUM_JOY_AXES - 1);
 	if(key == "right_y_axis") return set_int(config.right_y_axis, 0, NUM_JOY_AXES - 1);
 	if(key == "send_rate_hz") return set_int(config.send_rate_hz, MIN_SEND_RATE_HZ, MAX_SEND_RATE_HZ);
-	if(key == "mirror_enabled") return set_bool(config.mirror_enabled);
+	if(key == "mirror_enabled") return SettingResult::APPLIED; // Old setting: it is the slave 3DS that decides now. Ignored.
 	if(key == "mirror_ip") { config.mirror_ip = value; return SettingResult::APPLIED; }
 	if(key == "mirror_auto_ip") return set_bool(config.mirror_auto_ip);
 	if(key == "mirror_interval_ms") return set_int(config.mirror_interval_ms, MIN_MIRROR_INTERVAL_MS, MAX_MIRROR_INTERVAL_MS);
@@ -1060,8 +1059,7 @@ void Manager::set_config(const Config &new_config) {
 	std::lock_guard<std::mutex> lock(this->mtx);
 	this->config = new_config;
 	this->config_revision++;
-	// (Clicks on the window are only turned into touches on the 3DS if something is going to be sent)
-	this->touch_redirect_active = new_config.enabled && new_config.touch_enabled && !new_config.mirror_enabled;
+	this->touch_redirect_active = new_config.enabled && new_config.touch_enabled;
 	if(!this->touch_redirect_active)
 		this->touch.pressed = false;
 }
@@ -1172,7 +1170,18 @@ void Manager::release_touch() {
 }
 
 bool Manager::is_touch_redirect_active() const {
-	return this->touch_redirect_active;
+	// (Clicks on the window are only turned into touches on the 3DS if something is going to be sent)
+	return this->touch_redirect_active && !this->slave_pause.load();
+}
+
+void Manager::set_slave_pause(bool paused) {
+	if(this->slave_pause.exchange(paused) == paused)
+		return;
+	this->cv.notify_one(); // The sender notices at once
+}
+
+bool Manager::is_slave_pause() const {
+	return this->slave_pause.load();
 }
 
 void Manager::set_interface_button(int bit, bool pressed) {
@@ -1201,7 +1210,7 @@ std::string Manager::status_text(Status status, const std::string &ip) {
 		case Status::NO_HOST_SET:
 			return "Input redirection: no 3DS address set";
 		case Status::PAUSED:
-			return "Input redirection: sending paused while the bottom screen mirror is on (settings kept, virtual mouse still works)";
+			return "Input redirection: paused while a slave 3DS is connected (resumes when it disconnects; settings kept, virtual mouse still works)";
 		case Status::SENDING:
 			return "Input redirection: sending to " + ip;
 		case Status::RETRYING:
@@ -1828,76 +1837,6 @@ JoystickSnapshot Manager::select_joystick_snapshot(const JoystickSnapshot &input
 	return only;
 }
 
-static uint32_t read_le32(const uint8_t *p) {
-	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static void write_le32(uint8_t *p, uint32_t v) {
-	p[0] = (uint8_t)(v & 0xFF);
-	p[1] = (uint8_t)((v >> 8) & 0xFF);
-	p[2] = (uint8_t)((v >> 16) & 0xFF);
-	p[3] = (uint8_t)((v >> 24) & 0xFF);
-}
-
-int merge_remote_frame(uint8_t local[MOTION_FRAME_SIZE], int local_size, const uint8_t *remote, int remote_size) {
-	if((remote == NULL) || (remote_size < FRAME_SIZE))
-		return local_size;
-	// Idle values of the words that are not buttons
-	const uint32_t TOUCH_IDLE = 0x02000000, CIRCLE_PAD_IDLE = 0x007FF7FF, STICK_IDLE = 0x8080;
-
-	// Buttons are 0 when pressed: pressed in either one is pressed
-	write_le32(local + 0, read_le32(local + 0) & read_le32(remote + 0));
-	// The slave's finger, circle pad and C-Stick win when they are being used
-	if(read_le32(remote + 4) != TOUCH_IDLE)
-		write_le32(local + 4, read_le32(remote + 4));
-	if(read_le32(remote + 8) != CIRCLE_PAD_IDLE)
-		write_le32(local + 8, read_le32(remote + 8));
-	{
-		const uint32_t mine = read_le32(local + 12), theirs = read_le32(remote + 12);
-		const uint32_t stick = (((theirs >> 16) & 0xFFFF) != STICK_IDLE) ? ((theirs >> 16) & 0xFFFF) : ((mine >> 16) & 0xFFFF);
-		const uint32_t ir_buttons = ((mine >> 8) & 0xFF) | ((theirs >> 8) & 0xFF); // ZR, ZL
-		write_le32(local + 12, (stick << 16) | (ir_buttons << 8) | 0x81);
-	}
-	// HOME / POWER
-	write_le32(local + 16, read_le32(local + 16) | read_le32(remote + 16));
-
-	// Motion
-	if((remote_size >= MOTION_FRAME_SIZE) && ((read_le32(remote + FRAME_SIZE + 12) & 3) != 0)) {
-		memcpy(local + FRAME_SIZE, remote + FRAME_SIZE, MOTION_EXT_SIZE);
-		return MOTION_FRAME_SIZE;
-	}
-	return local_size;
-}
-
-void Manager::set_remote_frame(const uint8_t *frame, int size) {
-	if((frame == NULL) || (size < FRAME_SIZE))
-		return;
-	{
-		std::lock_guard<std::mutex> lock(this->mtx);
-		this->remote_size = (size >= MOTION_FRAME_SIZE) ? MOTION_FRAME_SIZE : FRAME_SIZE;
-		memcpy(this->remote_frame, frame, this->remote_size);
-		this->remote_time = std::chrono::steady_clock::now();
-		this->input_dirty = true; // Send it on right away
-	}
-	this->cv.notify_one();
-}
-
-void Manager::clear_remote_frame() {
-	{
-		std::lock_guard<std::mutex> lock(this->mtx);
-		if(this->remote_size == 0)
-			return;
-		this->remote_size = 0;
-		this->input_dirty = true;
-	}
-	this->cv.notify_one();
-}
-
-bool Manager::has_remote_frame() const {
-	std::lock_guard<std::mutex> lock(this->mtx);
-	return (this->remote_size != 0) && ((std::chrono::steady_clock::now() - this->remote_time) <= std::chrono::milliseconds(REMOTE_FRAME_TIMEOUT_MS));
-}
-
 int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const MotionSnapshot &motion, const Config &cfg) {
 	// Caller holds mtx. cfg is the config with the profile of the controller in use applied.
 	if(neutral) {
@@ -1919,9 +1858,6 @@ int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const Mot
 		memcpy(this->last_motion, out + FRAME_SIZE, MOTION_EXT_SIZE);
 		size = MOTION_FRAME_SIZE;
 	}
-	// The slave 3DS, if one is connected (the last_* copies above stay the ones of this program)
-	if((this->remote_size != 0) && ((std::chrono::steady_clock::now() - this->remote_time) <= std::chrono::milliseconds(REMOTE_FRAME_TIMEOUT_MS)))
-		size = merge_remote_frame(out, size, this->remote_frame, this->remote_size);
 	return size;
 }
 
@@ -2036,13 +1972,14 @@ void Manager::thread_main() {
 
 		last_loop = std::chrono::steady_clock::now();
 
-		// With the bottom screen mirror on, the slave 3DS is the one that sends inputs to the 3DS. Two senders would
-		// overwrite each other (each packet is the whole state), so this program stops sending, but everything else
-		// keeps running: the controller is still read, so the virtual mouse works, and no setting changes.
+		// While a slave 3DS is connected it is the one that sends inputs to the 3DS. Two senders would overwrite each
+		// other (each packet is the whole state), so this program stops sending, but everything else keeps running: the
+		// controller is still read, so the virtual mouse works, and no setting changes. When the slave goes away, sending
+		// resumes by itself.
 		Status new_status;
 		if(!cfg.enabled)
 			new_status = Status::DISABLED;
-		else if(cfg.mirror_enabled)
+		else if(this->slave_pause.load())
 			new_status = Status::PAUSED;
 		else if(cfg.ip.empty())
 			new_status = Status::NO_HOST_SET;

@@ -9,8 +9,11 @@
 //  - while it keeps asking, and its address is the one set as "slave 3DS IP", the picture is sent to it as
 //    320x240 RGB565 fragments every `mirror_interval_ms` milliseconds. Fragments that get lost are sent again when
 //    the 3DS asks for them.
-//  - the inputs of the slave 3DS come here too (instead of going to the controlled 3DS, where they would fight with
-//    the ones this program sends): they are merged into the frames of the Input Redirection manager.
+//  - there is no switch here: the 3DS decides. The first 3DS that asks while no slave is connected becomes the slave
+//    (its address is saved as the slave address, unless the automatic choice is turned off), and while a slave is
+//    connected the input redirection of this program is paused (see Manager::set_slave_pause): the slave 3DS sends the
+//    inputs to the controlled 3DS itself, and two senders would overwrite each other. When the slave says goodbye or
+//    stops asking, everything resumes by itself.
 // The bottom screen doesn't have to be visible in any window: the picture is taken from the captured frame.
 //
 // Like InputRedirection.hpp, this file doesn't depend on SFML so its logic can be unit tested alone.
@@ -48,9 +51,8 @@ void mirror_bottom_region(int base_rotation, int bot_x, int bot_y, int &region_x
 bool mirror_extract_bottom_screen(const uint8_t *frame, size_t frame_pixels, MirrorPixelFormat format, int stride, int region_x, int region_y, int base_rotation, uint16_t out[BMP_WIDTH * BMP_HEIGHT]);
 
 enum class MirrorStatus {
-	DISABLED,       // Turned off in the settings
-	NO_HOST_SET,    // Enabled, but no slave 3DS address set
-	WAITING,        // Enabled: waiting for the slave 3DS to ask for the picture
+	WAITING,        // No slave 3DS connected: waiting for one to ask
+	NO_HOST_SET,    // Nothing can connect: the automatic slave address is off and no address is set
 	SENDING,        // The slave 3DS is connected and the picture is being sent
 	NO_VIDEO,       // The slave 3DS is connected, but there is no 3DS video to send
 	PORT_IN_USE     // The UDP port couldn't be opened
@@ -73,8 +75,6 @@ public:
 	void submit_frame(const uint16_t *pixels);
 
 	MirrorStatus get_status() const;
-	// True while the inputs of the slave 3DS are being merged into the ones that are sent
-	bool is_relaying() const;
 	// Something worth telling the user (a 3DS became the slave): returns true once per message
 	bool consume_notice(std::string &text);
 	// Time between two groups of fragments, in microseconds. It grows when the 3DS keeps asking for fragments again (the
@@ -112,10 +112,9 @@ private:
 	uint32_t peer_address_be = 0;
 	uint16_t peer_port_be = 0;
 	std::chrono::steady_clock::time_point hold_until{}; // No new picture before this: the 3DS may still ask for repairs
-	bool relaying = false;
 	std::string notice;
-	MirrorStatus status = MirrorStatus::DISABLED;
-	MirrorStatus last_reported_status = MirrorStatus::DISABLED;
+	MirrorStatus status = MirrorStatus::WAITING;
+	MirrorStatus last_reported_status = MirrorStatus::WAITING;
 	std::string status_ip;
 };
 

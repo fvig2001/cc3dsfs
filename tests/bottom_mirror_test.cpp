@@ -141,23 +141,24 @@ static void test_extract_rejects_bad_input() {
 
 static void test_config() {
 	Config cfg;
-	CHECK(!cfg.mirror_enabled);
 	CHECK(cfg.mirror_ip.empty());
+	CHECK(cfg.mirror_auto_ip);
 	CHECK_EQ(cfg.mirror_interval_ms, DEFAULT_MIRROR_INTERVAL_MS);
-	CHECK(apply_config_setting(cfg, "mirror_enabled", "1") == SettingResult::APPLIED); CHECK(cfg.mirror_enabled);
+	// The old on/off setting is still understood (old files) but does nothing: it is the slave 3DS that decides now
+	CHECK(apply_config_setting(cfg, "mirror_enabled", "1") == SettingResult::APPLIED);
 	CHECK(apply_config_setting(cfg, "mirror_ip", "192.168.1.77") == SettingResult::APPLIED); CHECK(cfg.mirror_ip == "192.168.1.77");
 	CHECK(apply_config_setting(cfg, "mirror_interval_ms", "250") == SettingResult::APPLIED); CHECK_EQ(cfg.mirror_interval_ms, 250);
 	CHECK(apply_config_setting(cfg, "mirror_interval_ms", "0") == SettingResult::APPLIED); CHECK_EQ(cfg.mirror_interval_ms, 1);
 	CHECK(apply_config_setting(cfg, "mirror_interval_ms", "99999") == SettingResult::APPLIED); CHECK_EQ(cfg.mirror_interval_ms, 5000);
 	CHECK(apply_config_setting(cfg, "mirror_interval_ms", "abc") == SettingResult::BAD_VALUE);
-	CHECK(apply_config_setting(cfg, "mirror_enabled", "7") == SettingResult::APPLIED || true);
 
-	cfg.mirror_enabled = true; cfg.mirror_ip = "10.0.0.5"; cfg.mirror_interval_ms = 1234;
+	cfg.mirror_ip = "10.0.0.5"; cfg.mirror_interval_ms = 1234; cfg.mirror_auto_ip = false;
 	const std::string path = "/tmp/bottom_mirror_test.cfg";
 	CHECK_EQ(save_config(path, cfg), 0);
 	Config loaded;
 	CHECK_EQ(load_config(path, loaded), 0);
-	CHECK(loaded.mirror_enabled); CHECK(loaded.mirror_ip == "10.0.0.5"); CHECK_EQ(loaded.mirror_interval_ms, 1234);
+	CHECK(loaded.mirror_ip == "10.0.0.5"); CHECK_EQ(loaded.mirror_interval_ms, 1234); CHECK(!loaded.mirror_auto_ip);
+	{ std::ifstream f(path); std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()); CHECK(content.find("mirror_enabled") == std::string::npos); }   // not written any more
 	remove(path.c_str());
 
 	// The connection to a 3DS is not something a controller profile may change
@@ -270,30 +271,23 @@ static bool receive_picture(FakeSlave &slave, std::vector<uint8_t> &raw, uint32_
 static void test_thread_and_protocol() {
 	Manager manager;
 	Config cfg;
-	cfg.mirror_enabled = false;
 	cfg.mirror_ip = "127.0.0.1";
+	cfg.mirror_auto_ip = false;       // the slave address is set by hand here
 	cfg.mirror_interval_ms = 100;
 	manager.set_config(cfg);
 
 	BottomMirror mirror;
 	mirror.start(&manager);
 	std::this_thread::sleep_for(std::chrono::milliseconds(150));   // the thread opens its port
-	CHECK(mirror.get_status() == MirrorStatus::DISABLED);
+	CHECK(mirror.get_status() == MirrorStatus::WAITING);            // no slave yet: nothing to switch on or off here
 	CHECK(!mirror.wants_frame());
+	CHECK(!manager.is_slave_pause());
 
 	FakeSlave slave;
 	int state = -1;
-
-	// The 3DS can ask whether the picture is sent, also while it is off
-	CHECK(slave.ask_state(1, state)); CHECK_EQ(state, BMP_STATE_DISABLED);
 	uint8_t buf[BMP_MAX_PACKET_SIZE];
-	CHECK_EQ(slave.receive(buf, sizeof(buf), 300), 0);       // and nothing else is sent
-
-	// Turn it on: the same 3DS is now the slave, but no video has been given yet
-	cfg.mirror_enabled = true;
-	manager.set_config(cfg);          // no waiting: a request is answered with the settings of that moment
 	FakeVideo video(mirror);
-	CHECK(slave.ask_state(2, state)); CHECK_EQ(state, BMP_STATE_SENDING);
+	CHECK(slave.ask_state(2, state)); CHECK_EQ(state, BMP_STATE_SENDING);   // the 3DS is the slave as soon as it asks
 
 	// A whole picture arrives, byte for byte, as little endian RGB565
 	std::vector<uint8_t> raw; uint32_t id = 0;
@@ -331,6 +325,13 @@ static void test_thread_and_protocol() {
 		CHECK_EQ(ids[i], ids[i - 1] + 1);          // frame ids go up by one
 	}
 	CHECK(mirror.get_status() == MirrorStatus::SENDING);
+	{   // Status changes are reported once: first "sending" (it started as "waiting", which counts as reported)
+		MirrorStatus changed; std::string changed_text;
+		CHECK(mirror.consume_status_change(changed, changed_text));
+		CHECK(changed == MirrorStatus::SENDING);
+		CHECK(changed_text.find("127.0.0.1") != std::string::npos);
+		CHECK(!mirror.consume_status_change(changed, changed_text));
+	}
 
 	// Another machine than the slave is told so, and gets nothing (taking over a slave that never connected is
 	// what the automatic slave address does, so it is off here: test_auto_slave covers it)
@@ -342,6 +343,7 @@ static void test_thread_and_protocol() {
 	while(slave.receive(buf, sizeof(buf), 100) > 0) {}
 	CHECK_EQ(slave.receive(buf, sizeof(buf), 400), 0);
 	CHECK(mirror.get_status() == MirrorStatus::WAITING);
+	CHECK(!manager.is_slave_pause());
 
 	// It stops when the 3DS stops asking: back to the slave address, ask once, wait for the timeout
 	cfg.mirror_ip = "127.0.0.1";
@@ -353,9 +355,10 @@ static void test_thread_and_protocol() {
 	CHECK_EQ(slave.receive(buf, sizeof(buf), 600), 0);
 	CHECK(mirror.get_status() == MirrorStatus::WAITING);
 
-	// Status changes are reported once
+	// ... and "waiting" again once it is gone
 	MirrorStatus status; std::string text;
 	CHECK(mirror.consume_status_change(status, text));
+	CHECK(status == MirrorStatus::WAITING);
 	CHECK(!mirror.consume_status_change(status, text));
 
 	video.run = false;
@@ -365,7 +368,7 @@ static void test_thread_and_protocol() {
 static void test_no_video() {
 	Manager manager;
 	Config cfg;
-	cfg.mirror_enabled = true; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 50;
+	cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 50;
 	manager.set_config(cfg);
 	BottomMirror mirror;
 	mirror.start(&manager);
@@ -381,91 +384,7 @@ static void test_no_video() {
 	mirror.stop();
 }
 
-// ---------------------------------------------------------------------------
-// Merging the inputs of the slave 3DS
-// ---------------------------------------------------------------------------
-
-static void put32(uint8_t *p, uint32_t v) { p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; p[2] = (v >> 16) & 0xFF; p[3] = (v >> 24) & 0xFF; }
 static uint32_t get32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
-
-static void idle_frame(uint8_t *f) {
-	put32(f, 0xFFF); put32(f + 4, 0x02000000); put32(f + 8, 0x007FF7FF); put32(f + 12, 0x80800081); put32(f + 16, 0);
-}
-
-static void test_merge() {
-	uint8_t local[MOTION_FRAME_SIZE], remote[MOTION_FRAME_SIZE];
-
-	// Two idle frames stay idle
-	idle_frame(local); idle_frame(remote);
-	CHECK_EQ(merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE), FRAME_SIZE);
-	uint8_t idle[FRAME_SIZE]; idle_frame(idle);
-	CHECK(memcmp(local, idle, FRAME_SIZE) == 0);
-
-	// A pressed on the slave, B pressed locally: both are pressed (bit = 0)
-	idle_frame(local); idle_frame(remote);
-	put32(remote, 0xFFF & ~1u); put32(local, 0xFFF & ~2u);
-	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
-	CHECK_EQ(get32(local), 0xFFC);
-
-	// The idle slave never undoes what is pressed here, and the other way round
-	idle_frame(local); idle_frame(remote);
-	put32(local, 0xFFF & ~1u);
-	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
-	CHECK_EQ(get32(local), 0xFFE);
-
-	// Touch and circle pad: the slave's when used, otherwise the local ones
-	idle_frame(local); idle_frame(remote);
-	put32(local + 4, 0x01000000 | (100 << 12) | 200);
-	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
-	CHECK_EQ(get32(local + 4), 0x01000000u | (100 << 12) | 200);
-	put32(remote + 4, 0x01000000 | (7 << 12) | 9);
-	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
-	CHECK_EQ(get32(local + 4), 0x01000000u | (7 << 12) | 9);
-	idle_frame(local); idle_frame(remote);
-	put32(local + 8, 0x00ABC123); put32(remote + 8, 0x007FF7FF);
-	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
-	CHECK_EQ(get32(local + 8), 0x00ABC123);
-	put32(remote + 8, 0x00111222);
-	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
-	CHECK_EQ(get32(local + 8), 0x00111222);
-
-	// C-Stick / ZL / ZR: ZR from the slave and ZL from here are both on; the slave's stick wins when it is moved
-	idle_frame(local); idle_frame(remote);
-	put32(local + 12, (0x90u << 24) | (0x70u << 16) | (4u << 8) | 0x81);   // ZL, stick moved
-	put32(remote + 12, (0x80u << 24) | (0x80u << 16) | (2u << 8) | 0x81);  // ZR, stick idle
-	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
-	CHECK_EQ(get32(local + 12), (0x90u << 24) | (0x70u << 16) | (6u << 8) | 0x81);
-	put32(remote + 12, (0x20u << 24) | (0x30u << 16) | (2u << 8) | 0x81);  // the slave moves its stick
-	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
-	CHECK_EQ(get32(local + 12), (0x20u << 24) | (0x30u << 16) | (6u << 8) | 0x81);
-
-	// HOME
-	idle_frame(local); idle_frame(remote);
-	put32(remote + 16, 1);
-	merge_remote_frame(local, FRAME_SIZE, remote, FRAME_SIZE);
-	CHECK_EQ(get32(local + 16), 1);
-
-	// Motion: the slave's when it sends some; a slave without motion keeps the local one
-	idle_frame(local); idle_frame(remote);
-	for(int i = 0; i < 16; i++) { local[FRAME_SIZE + i] = 0; remote[FRAME_SIZE + i] = 0; }
-	local[FRAME_SIZE] = 5; put32(local + FRAME_SIZE + 12, 3);
-	CHECK_EQ(merge_remote_frame(local, MOTION_FRAME_SIZE, remote, FRAME_SIZE), MOTION_FRAME_SIZE);
-	CHECK_EQ(local[FRAME_SIZE], 5);
-	remote[FRAME_SIZE] = 9; put32(remote + FRAME_SIZE + 12, 3);
-	CHECK_EQ(merge_remote_frame(local, MOTION_FRAME_SIZE, remote, MOTION_FRAME_SIZE), MOTION_FRAME_SIZE);
-	CHECK_EQ(local[FRAME_SIZE], 9);
-	idle_frame(local);
-	CHECK_EQ(merge_remote_frame(local, FRAME_SIZE, remote, MOTION_FRAME_SIZE), MOTION_FRAME_SIZE);  // only the slave has motion
-	CHECK_EQ(local[FRAME_SIZE], 9);
-	put32(remote + FRAME_SIZE + 12, 0);                                                              // flags say: no valid data
-	idle_frame(local);
-	CHECK_EQ(merge_remote_frame(local, FRAME_SIZE, remote, MOTION_FRAME_SIZE), FRAME_SIZE);
-
-	// Garbage in: nothing happens
-	idle_frame(local);
-	CHECK_EQ(merge_remote_frame(local, FRAME_SIZE, NULL, 0), FRAME_SIZE);
-	CHECK_EQ(merge_remote_frame(local, FRAME_SIZE, remote, 8), FRAME_SIZE);
-}
 
 // A stand-in for the controlled 3DS: collects what this program sends to port 4950
 struct FakeMaster {
@@ -495,112 +414,6 @@ struct FakeMaster {
 	}
 };
 
-static int count_equal(const std::vector<uint32_t> &v, uint32_t value) { int c = 0; for(uint32_t x : v) c += (x == value); return c; }
-
-static void test_relay_end_to_end() {
-	FakeMaster master;
-	Manager manager;
-	Config cfg;
-	cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100;
-	cfg.mirror_enabled = false; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 100;   // (mirror off: see test_paused_while_mirror_on)
-	manager.set_config(cfg);
-	manager.start();
-	BottomMirror mirror;
-	mirror.start(&manager);
-	std::this_thread::sleep_for(std::chrono::milliseconds(200));
-	FakeSlave slave;
-
-	// This program alone: the master gets idle frames
-	master.flush();
-	std::vector<uint32_t> pads = master.collect(300);
-	CHECK(pads.size() > 10);
-	CHECK_EQ(count_equal(pads, 0xFFF), (int)pads.size());
-
-	// The slave introduces itself and is told to send its inputs here
-	uint8_t buf[BMP_MAX_PACKET_SIZE + 16];
-	slave.ask(1);
-	bmp_reply_t reply = {}; bool got_reply = false;
-	for(int i = 0; i < 20 && !got_reply; i++) { const int n = slave.receive(buf, sizeof(buf), 100); got_reply = (n > 0) && bmp_parse_reply(buf, n, &reply); }
-	CHECK(got_reply);
-	CHECK(reply.flags & BMP_REPLY_FLAG_RELAY);
-	for(int i = 0; i < 100 && !mirror.is_relaying(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));   // (the flag follows the reply)
-	CHECK(mirror.is_relaying());
-
-	// The slave holds A: the master must see A held in EVERY packet from now on (the old flicker was idle packets in between)
-	uint8_t frame[FRAME_SIZE], wire[BMP_INPUT_SIZE_MAX];
-	idle_frame(frame); put32(frame, 0xFFF & ~1u);
-	uint32_t seq = 1000;
-	size_t n = bmp_write_input(wire, seq++, frame, FRAME_SIZE);
-	sendto(slave.sock, wire, n, 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
-	std::this_thread::sleep_for(std::chrono::milliseconds(60));
-	master.flush();
-	pads = master.collect(1200);          // ... while the slave sends nothing more: the state stays
-	CHECK(pads.size() > 50);
-	CHECK_EQ(count_equal(pads, 0xFFE), (int)pads.size());
-
-	// A late, older packet (lower sequence number) must not undo it. The stream is alive: the slave keeps sending
-	idle_frame(frame); put32(frame, 0xFFF & ~1u);
-	n = bmp_write_input(wire, seq++, frame, FRAME_SIZE);
-	sendto(slave.sock, wire, n, 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
-	idle_frame(frame);
-	n = bmp_write_input(wire, 900, frame, FRAME_SIZE);
-	sendto(slave.sock, wire, n, 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
-	std::this_thread::sleep_for(std::chrono::milliseconds(60));
-	master.flush();
-	pads = master.collect(200);
-	CHECK_EQ(count_equal(pads, 0xFFE), (int)pads.size());
-
-	// Released
-	n = bmp_write_input(wire, seq++, frame, FRAME_SIZE);
-	sendto(slave.sock, wire, n, 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
-	std::this_thread::sleep_for(std::chrono::milliseconds(60));
-	master.flush();
-	pads = master.collect(200);
-	CHECK_EQ(count_equal(pads, 0xFFF), (int)pads.size());
-
-	// A 3DS that is not the slave can't inject inputs
-	cfg.mirror_ip = "127.0.0.9";
-	manager.set_config(cfg);
-	std::this_thread::sleep_for(std::chrono::milliseconds(150));
-	idle_frame(frame); put32(frame, 0xFFF & ~1u);
-	n = bmp_write_input(wire, seq++, frame, FRAME_SIZE);
-	sendto(slave.sock, wire, n, 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
-	std::this_thread::sleep_for(std::chrono::milliseconds(60));
-	master.flush();
-	pads = master.collect(200);
-	CHECK_EQ(count_equal(pads, 0xFFF), (int)pads.size());
-	cfg.mirror_ip = "127.0.0.1";
-	manager.set_config(cfg);
-	std::this_thread::sleep_for(std::chrono::milliseconds(150));
-
-	// If the slave goes quiet its buttons are released, they never stay held
-	slave.ask(2);
-	for(int i = 0; i < 20; i++) { if(slave.receive(buf, sizeof(buf), 100) > 0) break; }
-	n = bmp_write_input(wire, seq++, frame, FRAME_SIZE);       // A pressed again
-	sendto(slave.sock, wire, n, 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
-	std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	master.flush();
-	pads = master.collect(150);
-	CHECK(count_equal(pads, 0xFFE) > 5);
-	std::this_thread::sleep_for(std::chrono::milliseconds(REMOTE_FRAME_TIMEOUT_MS + 300));
-	master.flush();
-	pads = master.collect(200);
-	CHECK_EQ(count_equal(pads, 0xFFF), (int)pads.size());
-
-	// Without Input Redirection here there is nothing to relay to: the slave is told to send to the 3DS itself
-	cfg.enabled = false;
-	manager.set_config(cfg);
-	std::this_thread::sleep_for(std::chrono::milliseconds(150));
-	slave.ask(3);
-	got_reply = false;
-	for(int i = 0; i < 20 && !got_reply; i++) { const int r = slave.receive(buf, sizeof(buf), 100); got_reply = (r > 0) && bmp_parse_reply(buf, r, &reply) && (reply.nonce == 3); }
-	CHECK(got_reply);
-	CHECK(!(reply.flags & BMP_REPLY_FLAG_RELAY));
-
-	mirror.stop();
-	manager.stop();
-}
-
 // ---------------------------------------------------------------------------
 // Lost fragments
 // ---------------------------------------------------------------------------
@@ -608,7 +421,7 @@ static void test_relay_end_to_end() {
 static void test_repairs() {
 	Manager manager;
 	Config cfg;
-	cfg.mirror_enabled = true; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 1000;
+	cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 1000;
 	manager.set_config(cfg);
 	BottomMirror mirror;
 	mirror.start(&manager);
@@ -677,7 +490,7 @@ static void test_repairs() {
 static void test_hold_after_picture() {
 	Manager manager;
 	Config cfg;
-	cfg.mirror_enabled = true; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 1;   // as fast as possible
+	cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 1;   // as fast as possible
 	manager.set_config(cfg);
 	BottomMirror mirror;
 	mirror.start(&manager);
@@ -707,34 +520,40 @@ static void test_hold_after_picture() {
 	mirror.stop();
 }
 
-// With the mirror on, this program sends no inputs (the slave 3DS does), but keeps reading its sources and keeps its settings
-static void test_paused_while_mirror_on() {
+// While a slave 3DS is connected this program sends no inputs (the slave does), but keeps reading its sources and keeps
+// its settings. When the slave leaves, sending resumes by itself: nothing to switch in any menu.
+static void test_pause_follows_slave() {
 	FakeMaster master;
 	Manager manager;
 	std::atomic<int> polls{0};
 	manager.set_motion_source([&polls]() { polls++; return MotionSnapshot(); }, []() {});
 	Config cfg;
 	cfg.enabled = true; cfg.ip = "127.0.0.1"; cfg.send_rate_hz = 100; cfg.motion_enabled = true; cfg.touch_enabled = true;
-	cfg.mirror_enabled = false; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 100;
+	cfg.mirror_ip = ""; cfg.mirror_auto_ip = true; cfg.mirror_interval_ms = 100;
 	manager.set_config(cfg);
 	manager.start();
 	BottomMirror mirror;
 	mirror.start(&manager);
 	std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
+	// No slave: this program sends as usual
 	master.flush();
 	std::vector<uint32_t> pads = master.collect(300);
-	CHECK(pads.size() > 10);                        // sending as usual
+	CHECK(pads.size() > 10);
 	CHECK(manager.get_status() == Status::SENDING);
 	CHECK(manager.is_touch_redirect_active());
 
-	cfg.mirror_enabled = true;
-	manager.set_config(cfg);
-	std::this_thread::sleep_for(std::chrono::milliseconds(300));   // (one idle frame may still go out to let go of buttons)
+	// A 3DS connects: sending stops (one idle frame may still go out so no button stays held)
+	FakeSlave slave;
+	int state = -1;
+	CHECK(slave.ask_state(1, state));
+	CHECK_EQ(state, BMP_STATE_SENDING);
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
 	master.flush();
 	pads = master.collect(500);
 	CHECK_EQ((int)pads.size(), 0);                  // nothing is sent any more
 	CHECK(manager.get_status() == Status::PAUSED);
+	CHECK(manager.is_slave_pause());
 	CHECK(manager.get_config().enabled);            // the setting is untouched
 	CHECK(manager.get_config().ip == "127.0.0.1");
 	CHECK(!manager.is_touch_redirect_active());     // clicks on the window aren't swallowed as touches for nothing
@@ -743,43 +562,69 @@ static void test_paused_while_mirror_on() {
 	CHECK(polls.load() > before + 5);               // the controller is still read: the virtual mouse keeps working
 	CHECK(!Manager::status_text(Status::PAUSED, "").empty());
 
-	// The slave is told to send to the 3DS itself, not here
-	FakeSlave slave;
-	slave.ask(1);
-	uint8_t buf[BMP_MAX_PACKET_SIZE + 16]; bmp_reply_t reply = {}; bool got = false;
-	for(int i = 0; i < 20 && !got; i++) { const int n = slave.receive(buf, sizeof(buf), 100); got = (n > 0) && bmp_parse_reply(buf, n, &reply); }
-	CHECK(got);
-	CHECK(!(reply.flags & BMP_REPLY_FLAG_RELAY));
-	CHECK(!mirror.is_relaying());
-
-	cfg.mirror_enabled = false;
-	manager.set_config(cfg);
-	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	// It stays paused while the 3DS keeps asking
+	for(int i = 0; i < 3; i++) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(800));
+		CHECK(slave.ask_state(10 + i, state));
+	}
 	master.flush();
 	pads = master.collect(300);
-	CHECK(pads.size() > 10);                        // and it all resumes
-	CHECK(manager.get_status() == Status::SENDING);
+	CHECK_EQ((int)pads.size(), 0);
 
+	// The 3DS says goodbye: everything is back at once, without any menu
+	uint8_t bye[BMP_BYE_SIZE]; bmp_write_bye(bye, 99);
+	sendto(slave.sock, bye, sizeof(bye), 0, (sockaddr*)&slave.pc, sizeof(slave.pc));
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	CHECK(!manager.is_slave_pause());
+	CHECK(manager.get_status() == Status::SENDING);
+	CHECK(manager.is_touch_redirect_active());
+	master.flush();
+	pads = master.collect(300);
+	CHECK(pads.size() > 10);
+
+	// A 3DS that just disappears (no goodbye) is noticed by itself, after the timeout
+	CHECK(slave.ask_state(20, state));
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	CHECK(manager.is_slave_pause());
+	std::this_thread::sleep_for(std::chrono::milliseconds(BMP_CONNECTED_TIMEOUT_MS + 400));
+	CHECK(!manager.is_slave_pause());
+	master.flush();
+	pads = master.collect(300);
+	CHECK(pads.size() > 10);
+
+	// A goodbye from a stranger is ignored
+	CHECK(slave.ask_state(21, state));
+	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	CHECK(manager.is_slave_pause());
+	FakeSlave stranger("127.0.0.2");
+	stranger.pc = slave.pc;
+	sendto(stranger.sock, bye, sizeof(bye), 0, (sockaddr*)&stranger.pc, sizeof(stranger.pc));
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	CHECK(manager.is_slave_pause());
+
+	// Stopping the mirror gives the inputs back as well
 	mirror.stop();
+	CHECK(!manager.is_slave_pause());
 	manager.stop();
 }
 
-// A 3DS that connects while there is no slave becomes the slave
+// The first 3DS that connects while there is no slave becomes the slave
 static void test_auto_slave() {
 	Manager manager;
 	Config cfg;
-	cfg.mirror_enabled = true; cfg.mirror_ip = ""; cfg.mirror_interval_ms = 100;
+	cfg.mirror_ip = ""; cfg.mirror_interval_ms = 100;
 	manager.set_config(cfg);
 	const std::string path = "/tmp/bottom_mirror_auto_slave.cfg";
 	manager.set_autosave_path(path);
 	BottomMirror mirror;
 	mirror.start(&manager);
 	std::this_thread::sleep_for(std::chrono::milliseconds(150));
+	CHECK(mirror.get_status() == MirrorStatus::WAITING);
 
 	FakeSlave first("127.0.0.1");
 	int state = -1;
 	CHECK(first.ask_state(1, state));
-	CHECK_EQ(state, BMP_STATE_SENDING);             // accepted at once
+	CHECK_EQ(state, BMP_STATE_SENDING);             // accepted at once, nothing was set up
 	CHECK(manager.get_config().mirror_ip == "127.0.0.1");
 	std::string text;
 	CHECK(mirror.consume_notice(text));
@@ -795,27 +640,33 @@ static void test_auto_slave() {
 	CHECK(manager.get_config().mirror_ip == "127.0.0.1");
 	CHECK(first.ask_state(3, state)); CHECK_EQ(state, BMP_STATE_SENDING);
 
-	// ... until the first one has gone
-	std::this_thread::sleep_for(std::chrono::milliseconds(BMP_CONNECTED_TIMEOUT_MS + 300));
+	// ... but takes it at once when the first says goodbye (4 units on the desk: turn one off, turn the next on)
+	uint8_t bye[BMP_BYE_SIZE]; bmp_write_bye(bye, 7);
+	sendto(first.sock, bye, sizeof(bye), 0, (sockaddr*)&first.pc, sizeof(first.pc));
+	std::this_thread::sleep_for(std::chrono::milliseconds(150));
 	CHECK(second.ask_state(4, state));
 	CHECK_EQ(state, BMP_STATE_SENDING);
 	CHECK(manager.get_config().mirror_ip == "127.0.0.2");
 	CHECK(mirror.consume_notice(text));
 	CHECK(first.ask_state(5, state) == true && state == BMP_STATE_IP_MISMATCH);   // the old one is a stranger now
 
-	// Switched off: nothing is taken
+	// ... or after the timeout if the first just disappeared
+	std::this_thread::sleep_for(std::chrono::milliseconds(BMP_CONNECTED_TIMEOUT_MS + 300));
+	CHECK(first.ask_state(6, state));
+	CHECK_EQ(state, BMP_STATE_SENDING);
+	CHECK(manager.get_config().mirror_ip == "127.0.0.1");
+
+	// Switched off: only the address set by hand is accepted
 	cfg = manager.get_config();
 	cfg.mirror_auto_ip = false; cfg.mirror_ip = "";
 	manager.set_config(cfg);
 	std::this_thread::sleep_for(std::chrono::milliseconds(BMP_CONNECTED_TIMEOUT_MS + 300));
-	CHECK(first.ask_state(6, state)); CHECK_EQ(state, BMP_STATE_IP_MISMATCH);
+	CHECK(first.ask_state(7, state)); CHECK_EQ(state, BMP_STATE_IP_MISMATCH);
 	CHECK(manager.get_config().mirror_ip.empty());
-
-	// The mirror off: nothing is taken either
-	cfg.mirror_auto_ip = true; cfg.mirror_enabled = false;
+	CHECK(mirror.get_status() == MirrorStatus::NO_HOST_SET);
+	cfg.mirror_ip = "127.0.0.1";
 	manager.set_config(cfg);
-	CHECK(first.ask_state(7, state)); CHECK_EQ(state, BMP_STATE_DISABLED);
-	CHECK(manager.get_config().mirror_ip.empty());
+	CHECK(first.ask_state(8, state)); CHECK_EQ(state, BMP_STATE_SENDING);
 
 	// The setting is kept in the file
 	cfg.mirror_auto_ip = false;
@@ -831,7 +682,7 @@ static void test_auto_slave() {
 static void test_pacing_adapts() {
 	Manager manager;
 	Config cfg;
-	cfg.mirror_enabled = true; cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 1;
+	cfg.mirror_ip = "127.0.0.1"; cfg.mirror_interval_ms = 1;
 	manager.set_config(cfg);
 	BottomMirror mirror;
 	mirror.start(&manager);
@@ -881,7 +732,7 @@ static void test_pacing_adapts() {
 
 static void test_status_texts() {
 	CHECK(BottomMirror::status_text(MirrorStatus::SENDING, "1.2.3.4").find("1.2.3.4") != std::string::npos);
-	CHECK(!BottomMirror::status_text(MirrorStatus::DISABLED, "").empty());
+	CHECK(!BottomMirror::status_text(MirrorStatus::WAITING, "").empty());
 }
 
 int main() {
@@ -890,14 +741,12 @@ int main() {
 	test_pixel_formats();
 	test_extract_rejects_bad_input();
 	test_config();
-	test_merge();
 	test_status_texts();
 	test_thread_and_protocol();
 	test_no_video();
 	test_repairs();
 	test_hold_after_picture();
-	test_relay_end_to_end();
-	test_paused_while_mirror_on();
+	test_pause_follows_slave();
 	test_auto_slave();
 	test_pacing_adapts();
 	if(failures == 0) printf("ALL BOTTOM MIRROR TESTS PASSED\n");
