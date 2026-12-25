@@ -87,6 +87,8 @@ extern "C" {
 #define BMP_TYPE_FRAGMENT         3
 #define BMP_TYPE_NACK             4
 #define BMP_TYPE_BYE              5
+#define BMP_TYPE_PAD              6   /* client -> PC, 14 bytes: +8 u8 bit0 L3 bit1 R3, +10 s16 rx, +12 s16 ry (up = +) */
+#define BMP_TYPE_STATE            7   /* PC -> client, 14 bytes: +8 u8 bit0 mouse on, bit1 touching, bit2 motion off, +10 u16 x, +12 u16 y */
 
 #define BMP_STATE_UNUSED          0      /* (was: sending turned off in cc3dsfs; there is no such switch any more) */
 #define BMP_STATE_SENDING         1      /* this 3DS is the slave: its picture is being sent */
@@ -181,7 +183,7 @@ static inline int bmp_packet_type(const uint8_t *buf, size_t len)
         return 0;
     if (buf[4] != BMP_VERSION)
         return 0;
-    if (buf[5] < BMP_TYPE_REQUEST || buf[5] > BMP_TYPE_BYE)
+    if (buf[5] < BMP_TYPE_REQUEST || buf[5] > BMP_TYPE_STATE)
         return 0;
     return buf[5];
 }

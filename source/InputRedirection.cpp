@@ -1171,13 +1171,34 @@ void Manager::release_touch() {
 
 bool Manager::is_touch_redirect_active() const {
 	// (Clicks on the window are only turned into touches on the 3DS if something is going to be sent)
-	return this->touch_redirect_active && !this->slave_pause.load();
+	return this->touch_redirect_active && (!this->slave_pause.load() || this->slave_takes_touch.load());
 }
 
 void Manager::set_slave_pause(bool paused) {
 	if(this->slave_pause.exchange(paused) == paused)
 		return;
+	if(!paused)
+		this->slave_takes_touch = false;
 	this->cv.notify_one(); // The sender notices at once
+}
+
+void Manager::set_remote_pad(bool l3, bool r3, float rx, float ry) {
+	{
+		std::lock_guard<std::mutex> lock(this->mtx);
+		this->remote_l3 = l3;
+		this->remote_r3 = r3;
+		this->remote_rx = rx;
+		this->remote_ry = ry;
+		this->remote_time = std::chrono::steady_clock::now();
+		this->input_dirty = true;
+	}
+	this->slave_takes_touch = true;
+	this->cv.notify_one();
+}
+
+TouchState Manager::get_touch() const {
+	std::lock_guard<std::mutex> lock(this->mtx);
+	return this->touch;
 }
 
 bool Manager::is_slave_pause() const {
@@ -1848,6 +1869,14 @@ int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const Mot
 	RawState raw = resolve_joystick(used_joystick, cfg);
 	if(cfg.sdl_buttons && motion.pad_valid && sdl_selected)
 		merge_sdl_pad(raw, motion, cfg);
+	if(this->slave_pause.load() && (std::chrono::steady_clock::now() - this->remote_time < std::chrono::milliseconds(700))) {
+		raw.active[SLOT_L3] = raw.active[SLOT_L3] || this->remote_l3;
+		raw.active[SLOT_R3] = raw.active[SLOT_R3] || this->remote_r3;
+		if((this->remote_rx * this->remote_rx + this->remote_ry * this->remote_ry) > (raw.rx * raw.rx + raw.ry * raw.ry)) {
+			raw.rx = this->remote_rx;
+			raw.ry = this->remote_ry;
+		}
+	}
 	this->update_special_buttons(raw, cfg); // Also takes the right stick away from the 3DS while the mouse mode is on
 	encode_frame(out, raw, this->touch, this->ui_interface_bits, cfg);
 	memcpy(this->last_frame, out, FRAME_SIZE);

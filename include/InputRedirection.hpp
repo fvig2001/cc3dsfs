@@ -427,6 +427,10 @@ public:
 	// the controllers are still read (virtual mouse) and no setting changes. Called by BottomMirror. Thread safe.
 	void set_slave_pause(bool paused);
 	bool is_slave_pause() const;
+	// L3 / R3 / right stick of a slave that isn't a 3DS, for the virtual mouse
+	void set_remote_pad(bool l3, bool r3, float rx, float ry);
+	TouchState get_touch() const;
+	bool is_motion_user_off() const { return this->motion_user_off.load(); }
 	void set_interface_button(int bit, bool pressed);
 
 	Status get_status() const;
@@ -454,6 +458,10 @@ private:
 	bool last_motion_valid = false;
 	bool input_dirty = false; // Something changed: send now instead of waiting for the next tick
 	std::atomic<bool> slave_pause{false};
+	std::atomic<bool> slave_takes_touch{false}; // Window clicks are forwarded to the slave
+	bool remote_l3 = false, remote_r3 = false;  // Guarded by mtx, like the two below
+	float remote_rx = 0.0f, remote_ry = 0.0f;
+	std::chrono::steady_clock::time_point remote_time{};
 	std::function<MotionSnapshot()> motion_poll;
 	std::function<void()> motion_close;
 	std::function<void(bool, bool)> motion_configure;

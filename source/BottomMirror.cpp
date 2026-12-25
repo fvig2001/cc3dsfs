@@ -1,4 +1,6 @@
 #include "BottomMirror.hpp"
+#include <SFML/Graphics/Image.hpp>
+#include <vector>
 
 #include <algorithm>
 #include <cstring>
@@ -188,9 +190,9 @@ static const int FRAGMENTS_PER_BURST = 2;
 static const int BURST_PERIOD_MIN_US = 3000;
 static const int BURST_PERIOD_MAX_US = 15000;
 // Receivers that set bit 0 of the request's reserved field (phones, handhelds)
-static const int FAST_FRAGMENTS_PER_BURST = 8;
+static const int FAST_FRAGMENTS_PER_BURST = 4;
 static const int FAST_BURST_PERIOD_MIN_US = 1000;
-static const int FAST_BURST_PERIOD_MAX_US = 8000;
+static const int FAST_BURST_PERIOD_MAX_US = 3000;
 static const int FAST_HOLD_MS = 6;
 static const int FAST_HOLD_NACK_MS = 15;
 static const int REPAIRS_THAT_MEAN_TOO_FAST = BMP_FRAGMENTS_PER_FRAME / 16; // More than this many lost fragments in a picture
@@ -218,22 +220,23 @@ static bool send_datagram(mirror_socket_t sock, const sockaddr_in &peer, const u
 
 // Sends the fragments of a picture. all = every fragment, otherwise only the ones set in missing[16]. Returns false if
 // the 3DS can't be reached (the rest is dropped).
-static bool send_fragments(mirror_socket_t sock, const sockaddr_in &peer, uint32_t frame_id, const uint8_t *bytes, bool all, const uint8_t missing[16], std::chrono::microseconds burst_period, int per_burst) {
+static bool send_fragments(mirror_socket_t sock, const sockaddr_in &peer, uint32_t frame_id, const uint8_t *bytes, bool all, const uint8_t missing[16], std::chrono::microseconds burst_period, int per_burst, size_t total, uint8_t format) {
+	const int count = (int)((total + BMP_FRAGMENT_PAYLOAD - 1) / BMP_FRAGMENT_PAYLOAD);
 	uint8_t packet[BMP_MAX_PACKET_SIZE];
 	mirror_clock::time_point next_burst = mirror_clock::now() + burst_period;
 	int in_burst = 0;
-	for(int index = 0; index < BMP_FRAGMENTS_PER_FRAME; index++) {
+	for(int index = 0; index < count; index++) {
 		if(!all && !(missing[index >> 3] & (1 << (index & 7))))
 			continue;
 		const size_t offset = (size_t)index * BMP_FRAGMENT_PAYLOAD;
-		const size_t length = std::min((size_t)BMP_FRAGMENT_PAYLOAD, (size_t)BMP_FRAME_BYTES - offset);
+		const size_t length = std::min((size_t)BMP_FRAGMENT_PAYLOAD, total - offset);
 		bmp_fragment_t fragment;
 		fragment.frame_id = frame_id;
 		fragment.index = (uint16_t)index;
-		fragment.count = BMP_FRAGMENTS_PER_FRAME;
+		fragment.count = (uint16_t)count;
 		fragment.width = BMP_WIDTH;
 		fragment.height = BMP_HEIGHT;
-		fragment.format = BMP_FORMAT_RGB565;
+		fragment.format = format;
 		fragment.payload_len = (uint16_t)length;
 		bmp_write_fragment_header(packet, &fragment);
 		memcpy(packet + BMP_FRAGMENT_HEADER_SIZE, bytes + offset, length);
@@ -357,7 +360,27 @@ bool BottomMirror::consume_status_change(MirrorStatus &new_status, std::string &
 
 // Sends pictures (and repairs) to the 3DS. It is a thread of its own because a picture takes a couple of hundred
 // milliseconds to send, and the thread that listens (requests, inputs of the 3DS, repair requests) can't wait for that.
+// 320x240 RGB565 (little endian) to JPEG, about a tenth of the size
+static bool encode_jpeg(const uint8_t *src, std::vector<uint8_t> &out) {
+	std::vector<uint8_t> rgba((size_t)BMP_WIDTH * BMP_HEIGHT * 4, 255);
+	for(int i = 0; i < BMP_WIDTH * BMP_HEIGHT; i++) {
+		const unsigned p = src[i * 2] | (src[i * 2 + 1] << 8);
+		rgba[i * 4] = (uint8_t)(((p >> 11) * 255) / 31);
+		rgba[i * 4 + 1] = (uint8_t)((((p >> 5) & 63) * 255) / 63);
+		rgba[i * 4 + 2] = (uint8_t)(((p & 31) * 255) / 31);
+	}
+	const sf::Image image(sf::Vector2u(BMP_WIDTH, BMP_HEIGHT), rgba.data());
+	const auto encoded = image.saveToMemory("jpg");
+	if((!encoded) || encoded->empty() || (encoded->size() > BMP_FRAME_BYTES))
+		return false;
+	out = *encoded;
+	return true;
+}
+
 void BottomMirror::sender_main() {
+	std::vector<uint8_t> wire, previous; // What goes out, and the pixels it was made from
+	uint8_t format = BMP_FORMAT_RGB565;
+	mirror_clock::time_point last_full{};
 	std::unique_lock<std::mutex> lock(this->mtx);
 	while(this->running.load()) {
 		this->send_cv.wait(lock, [this]{ return (!this->running.load()) || this->send_pending || this->resend_pending; });
@@ -393,7 +416,24 @@ void BottomMirror::sender_main() {
 		const bool fast = this->fast_peer.load();
 		lock.unlock();
 		if(sock != MIRROR_INVALID_SOCK)
-			send_fragments(sock, peer, frame_id, this->picture_bytes, all, missing, burst_period, fast ? FAST_FRAGMENTS_PER_BURST : FRAGMENTS_PER_BURST);
+			{
+			// An unchanged picture is only repeated 5 times a second
+			const bool jpeg = this->jpeg_peer.load();
+			const bool same = all && jpeg && (previous.size() == BMP_FRAME_BYTES) && (memcmp(previous.data(), this->picture_bytes, BMP_FRAME_BYTES) == 0);
+			if(same && (mirror_clock::now() - last_full < std::chrono::milliseconds(200)))
+				std::this_thread::sleep_for(std::chrono::milliseconds(8));
+			else {
+				if(all) {
+					previous.assign(this->picture_bytes, this->picture_bytes + BMP_FRAME_BYTES);
+					format = (jpeg && encode_jpeg(this->picture_bytes, wire)) ? 1 : BMP_FORMAT_RGB565;
+					if(format == BMP_FORMAT_RGB565)
+						wire = previous;
+					last_full = mirror_clock::now();
+				}
+				if(!wire.empty())
+					send_fragments(sock, peer, frame_id, wire.data(), all, missing, burst_period, fast ? FAST_FRAGMENTS_PER_BURST : FRAGMENTS_PER_BURST, wire.size(), format);
+			}
+		}
 		lock.lock();
 		this->sending = false;
 		// Time for the 3DS to ask for what it didn't get before the next picture makes it give up on this one. After a
@@ -424,6 +464,8 @@ void BottomMirror::thread_main() {
 	mirror_clock::time_point next_due = mirror_clock::now();
 	mirror_clock::time_point wanted_since{};
 	uint32_t frame_id = 0;
+	uint8_t last_state[14] = {0};
+	mirror_clock::time_point last_state_time{};
 	int missing_in_picture = 0; // Fragments the 3DS asked for again since the last picture was handed over
 
 	while(this->running.load()) {
@@ -541,11 +583,17 @@ void BottomMirror::thread_main() {
 						if(is_slave) {
 							peer = from;
 							const bool fast = (buffer[6] & 1) != 0;
+							this->jpeg_peer = (buffer[6] & 2) != 0;
 							if(this->fast_peer.exchange(fast) != fast)
 								this->burst_period_us = fast ? FAST_BURST_PERIOD_MIN_US : BURST_PERIOD_MIN_US;
 							have_request = true;
 							last_request = mirror_clock::now();
 						}
+					}
+					else if((type == BMP_TYPE_PAD) && is_slave && (received >= 14)) {
+						const float rx = (int16_t)bmp_get16(buffer + 10) / 32767.0f;
+						const float ry = (int16_t)bmp_get16(buffer + 12) / 32767.0f;
+						this->manager->set_remote_pad((buffer[8] & 1) != 0, (buffer[8] & 2) != 0, rx, ry);
 					}
 					else if((type == BMP_TYPE_BYE) && is_slave && bmp_parse_bye(buffer, (size_t)received, &nonce)) {
 						// The slave is done: this program takes its inputs back at once
@@ -591,6 +639,21 @@ void BottomMirror::thread_main() {
 		if(connected != slave_paused_input) {
 			slave_paused_input = connected;
 			this->manager->set_slave_pause(connected);
+		}
+
+		// Mouse mode and window clicks, for clients that understand it: on change, and 5 times a second
+		if(connected && this->fast_peer.load() && (sock != MIRROR_INVALID_SOCK)) {
+			const TouchState touch = this->manager->get_touch();
+			uint8_t state[14] = {0};
+			bmp_write_common(state, BMP_TYPE_STATE);
+			state[8] = (this->manager->is_mouse_mode_active() ? 1 : 0) | (touch.pressed ? 2 : 0) | (this->manager->is_motion_user_off() ? 4 : 0);
+			bmp_put16(state + 10, (uint16_t)std::max(touch.x, 0));
+			bmp_put16(state + 12, (uint16_t)std::max(touch.y, 0));
+			if((memcmp(state, last_state, sizeof(state)) != 0) || (after - last_state_time >= std::chrono::milliseconds(200))) {
+				sendto(sock, (const char*)state, sizeof(state), 0, (const sockaddr*)&peer, sizeof(peer));
+				memcpy(last_state, state, sizeof(state));
+				last_state_time = after;
+			}
 		}
 
 		bool no_video = false;
