@@ -187,6 +187,12 @@ static void mirror_wait_until(mirror_clock::time_point target) {
 static const int FRAGMENTS_PER_BURST = 2;
 static const int BURST_PERIOD_MIN_US = 3000;
 static const int BURST_PERIOD_MAX_US = 15000;
+// Receivers that set bit 0 of the request's reserved field (phones, handhelds)
+static const int FAST_FRAGMENTS_PER_BURST = 8;
+static const int FAST_BURST_PERIOD_MIN_US = 1000;
+static const int FAST_BURST_PERIOD_MAX_US = 8000;
+static const int FAST_HOLD_MS = 6;
+static const int FAST_HOLD_NACK_MS = 15;
 static const int REPAIRS_THAT_MEAN_TOO_FAST = BMP_FRAGMENTS_PER_FRAME / 16; // More than this many lost fragments in a picture
 // How long the picture is waited for before telling the 3DS that there is no video
 static const std::chrono::seconds NO_VIDEO_AFTER(2);
@@ -212,7 +218,7 @@ static bool send_datagram(mirror_socket_t sock, const sockaddr_in &peer, const u
 
 // Sends the fragments of a picture. all = every fragment, otherwise only the ones set in missing[16]. Returns false if
 // the 3DS can't be reached (the rest is dropped).
-static bool send_fragments(mirror_socket_t sock, const sockaddr_in &peer, uint32_t frame_id, const uint8_t *bytes, bool all, const uint8_t missing[16], std::chrono::microseconds burst_period) {
+static bool send_fragments(mirror_socket_t sock, const sockaddr_in &peer, uint32_t frame_id, const uint8_t *bytes, bool all, const uint8_t missing[16], std::chrono::microseconds burst_period, int per_burst) {
 	uint8_t packet[BMP_MAX_PACKET_SIZE];
 	mirror_clock::time_point next_burst = mirror_clock::now() + burst_period;
 	int in_burst = 0;
@@ -234,7 +240,7 @@ static bool send_fragments(mirror_socket_t sock, const sockaddr_in &peer, uint32
 		if(!send_datagram(sock, peer, packet, (int)(BMP_FRAGMENT_HEADER_SIZE + length)))
 			return false;
 
-		if(++in_burst == FRAGMENTS_PER_BURST) {
+		if(++in_burst == per_burst) {
 			in_burst = 0;
 			mirror_wait_until(next_burst);
 			next_burst += burst_period;
@@ -384,14 +390,15 @@ void BottomMirror::sender_main() {
 		}
 		const std::chrono::microseconds burst_period(this->burst_period_us.load());
 		this->sending = true;
+		const bool fast = this->fast_peer.load();
 		lock.unlock();
 		if(sock != MIRROR_INVALID_SOCK)
-			send_fragments(sock, peer, frame_id, this->picture_bytes, all, missing, burst_period);
+			send_fragments(sock, peer, frame_id, this->picture_bytes, all, missing, burst_period, fast ? FAST_FRAGMENTS_PER_BURST : FRAGMENTS_PER_BURST);
 		lock.lock();
 		this->sending = false;
 		// Time for the 3DS to ask for what it didn't get before the next picture makes it give up on this one. After a
 		// repair, the 3DS waits for it to arrive before it asks again: the next picture must wait for that too.
-		const auto hold_end = mirror_clock::now() + std::chrono::milliseconds(all ? BMP_REPAIR_HOLD_MS : (BMP_REPAIR_HOLD_NACK_MS + BMP_REPAIR_HOLD_PER_FRAGMENT_MS * repaired));
+		const auto hold_end = mirror_clock::now() + std::chrono::milliseconds(all ? (fast ? FAST_HOLD_MS : BMP_REPAIR_HOLD_MS) : (fast ? FAST_HOLD_NACK_MS + repaired / 4 : BMP_REPAIR_HOLD_NACK_MS + BMP_REPAIR_HOLD_PER_FRAGMENT_MS * repaired));
 		if(hold_end > this->hold_until)
 			this->hold_until = hold_end;
 	}
@@ -464,6 +471,9 @@ void BottomMirror::thread_main() {
 		else if(have_request && (next_due > now))
 			timeout_ms = (int)std::max<long long>(1, std::min<long long>(50, std::chrono::duration_cast<std::chrono::milliseconds>(next_due - now).count()));
 
+		else if(slave_paused_input) // connected: check often whether the sender is free
+			timeout_ms = 1;
+
 		if(sock != MIRROR_INVALID_SOCK) {
 			fd_set readable;
 			FD_ZERO(&readable);
@@ -530,6 +540,9 @@ void BottomMirror::thread_main() {
 						sendto(sock, (const char*)out, BMP_REPLY_SIZE, 0, (const sockaddr*)&from, sizeof(from));
 						if(is_slave) {
 							peer = from;
+							const bool fast = (buffer[6] & 1) != 0;
+							if(this->fast_peer.exchange(fast) != fast)
+								this->burst_period_us = fast ? FAST_BURST_PERIOD_MIN_US : BURST_PERIOD_MIN_US;
 							have_request = true;
 							last_request = mirror_clock::now();
 						}
@@ -548,7 +561,7 @@ void BottomMirror::thread_main() {
 								this->resend_missing[i] |= missing[i];
 							this->resend_pending = true;
 							// No new picture until the repair has had time to arrive (the 3DS asks again only after that)
-							const auto hold_end = mirror_clock::now() + std::chrono::milliseconds(BMP_REPAIR_HOLD_NACK_MS + BMP_REPAIR_HOLD_PER_FRAGMENT_MS * asked);
+							const auto hold_end = mirror_clock::now() + std::chrono::milliseconds(this->fast_peer.load() ? FAST_HOLD_NACK_MS + asked / 4 : BMP_REPAIR_HOLD_NACK_MS + BMP_REPAIR_HOLD_PER_FRAGMENT_MS * asked);
 							if(hold_end > this->hold_until)
 								this->hold_until = hold_end;
 							missing_in_picture += asked;
@@ -593,9 +606,9 @@ void BottomMirror::thread_main() {
 				// Many repairs for the last picture: the link can't take this speed. Whole pictures: it can take a bit more.
 				int period = this->burst_period_us.load();
 				if(missing_in_picture > REPAIRS_THAT_MEAN_TOO_FAST)
-					period = std::min(BURST_PERIOD_MAX_US, period * 3 / 2);
+					period = std::min(this->fast_peer.load() ? FAST_BURST_PERIOD_MAX_US : BURST_PERIOD_MAX_US, period * 3 / 2);
 				else if(missing_in_picture == 0)
-					period = std::max(BURST_PERIOD_MIN_US, period * 9 / 10);
+					period = std::max(this->fast_peer.load() ? FAST_BURST_PERIOD_MIN_US : BURST_PERIOD_MIN_US, period * 9 / 10);
 				this->burst_period_us = period;
 				missing_in_picture = 0;
 				this->peer_address_be = peer.sin_addr.s_addr;

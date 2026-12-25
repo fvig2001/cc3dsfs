@@ -94,6 +94,7 @@ private:
 	std::atomic<bool> running{false};
 	std::atomic<bool> frame_wanted{false};
 	std::atomic<int> burst_period_us{3000};
+	std::atomic<bool> fast_peer{false}; // The receiver asked for fast pacing (not a 3DS)
 	std::atomic<long long> shared_socket{-1}; // The socket of the listening thread, also used by the sending thread
 
 	mutable std::mutex mtx;
