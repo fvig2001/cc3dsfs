@@ -571,7 +571,22 @@ static bool handleAudioDeviceChanges(Audio &audio, AudioData *audio_data, std::o
 	return success;
 }
 
-static void soundCall(AudioData *audio_data, CaptureData* capture_data, volatile bool* can_do_output) {
+static uint32_t get_audio_rate_hz(AudioSampleRate rate) {
+	switch(rate) {
+		case SAMPLE_RATE_48K:
+			return 48000;
+		case SAMPLE_RATE_44_1K:
+			return 44100;
+		case SAMPLE_RATE_32K:
+			return 32000;
+		case SAMPLE_RATE_32768:
+			return 32768;
+		default:
+			return SAMPLE_RATE_DS_BASE / SAMPLE_RATE_DS_DIVISOR;
+	}
+}
+
+static void soundCall(AudioData *audio_data, CaptureData* capture_data, volatile bool* can_do_output, ir::BottomMirror *mirror) {
 	std::int16_t (*out_buf)[MAX_SAMPLES_IN] = new std::int16_t[NUM_CONCURRENT_AUDIO_BUFFERS][MAX_SAMPLES_IN];
 	Audio audio(audio_data);
 	int audio_buf_counter = 0;
@@ -599,13 +614,15 @@ static void soundCall(AudioData *audio_data, CaptureData* capture_data, volatile
 				CaptureDataSingleBuffer* data_buffer = capture_data->data_buffers.GetReaderBuffer(CAPTURE_READER_AUDIO);
 				if(data_buffer != NULL) {
 					loaded_samples = audio.samples.size();
-					if((data_buffer->read >= get_video_in_size(capture_data, data_buffer->is_3d, data_buffer->should_be_3d, data_buffer->buffer_video_data_type)) && (loaded_samples < MAX_MAX_AUDIO_LATENCY) && capture_data->status.connected) {
+					if((data_buffer->read >= get_video_in_size(capture_data, data_buffer->is_3d, data_buffer->should_be_3d, data_buffer->buffer_video_data_type)) && ((loaded_samples < MAX_MAX_AUDIO_LATENCY) || mirror->wants_audio()) && capture_data->status.connected) {
 						uint64_t n_samples = get_audio_n_samples(capture_data, data_buffer);
 						double out_time = data_buffer->time_in_buf;
 						bool conversion_success = convertAudioToOutput(out_buf[audio_buf_counter], n_samples, last_buffer_index, endianness, data_buffer, &capture_data->status);
 						if(!conversion_success)
 							audio_data->signal_conversion_error();
-						if(n_samples > 0) {
+						if(n_samples > 0)
+							mirror->submit_audio(out_buf[audio_buf_counter], (size_t)n_samples, get_audio_rate_hz(capture_data->status.device.sample_rate));
+						if((n_samples > 0) && (loaded_samples < MAX_MAX_AUDIO_LATENCY)) {
 							audio.samples.emplace(out_buf[audio_buf_counter], n_samples, out_time);
 							if(++audio_buf_counter >= NUM_CONCURRENT_AUDIO_BUFFERS)
 								audio_buf_counter = 0;
@@ -844,9 +861,9 @@ static bool apply_external_ir_setting(ir::Config &config, const std::string &key
 	}
 }
 
-// Bottom screen mirror: picks the bottom screen out of the frame that was just converted and gives it to the thread
+// Screen mirror: picks the wanted screens out of the frame that was just converted and gives it to the thread
 // that sends it to the slave 3DS. Only done when that thread asks for a picture, so it costs nothing the rest of the time.
-static void submit_bottom_mirror_frame(ir::BottomMirror &mirror, CaptureStatus *status, VideoOutputData *frame, InputVideoDataType video_data_type) {
+static void submit_mirror_frames(ir::BottomMirror &mirror, CaptureStatus *status, VideoOutputData *frame, InputVideoDataType video_data_type, bool interleaved_3d) {
 	const CaptureDevice &device = status->device;
 	if(!device.is_3ds)
 		return; // The picture is always the 320x240 screen of a 3DS
@@ -864,12 +881,33 @@ static void submit_bottom_mirror_frame(ir::BottomMirror &mirror, CaptureStatus *
 		default:
 			break;
 	}
-	const int stride = ir::mirror_frame_stride(get_3d_enabled(status), device.continuous_3d_screens, device.base_rotation);
-	int region_x, region_y, region_width, region_height;
-	ir::mirror_bottom_region(device.base_rotation, device.bot_screen_x, device.bot_screen_y, region_x, region_y, region_width, region_height);
-	static uint16_t picture[BMP_WIDTH * BMP_HEIGHT];
-	if(ir::mirror_extract_bottom_screen((const uint8_t*)frame, MAX_IN_VIDEO_SIZE, format, stride, region_x, region_y, device.base_rotation, picture))
-		mirror.submit_frame(picture);
+	const bool enabled_3d = get_3d_enabled(status);
+	const bool interleaved = enabled_3d && interleaved_3d;
+	const bool vertical = (device.base_rotation / 10) % 2;
+	int stride = ir::mirror_frame_stride(enabled_3d, device.continuous_3d_screens, device.base_rotation);
+	if(interleaved && (!vertical))
+		stride = TOP_WIDTH_3DS * 2;
+	if(mirror.wants_frame()) {
+		int region_x, region_y, region_width, region_height;
+		ir::mirror_bottom_region(device.base_rotation, device.bot_screen_x, device.bot_screen_y, region_x, region_y, region_width, region_height);
+		static uint16_t picture[BMP_WIDTH * BMP_HEIGHT];
+		if(ir::mirror_extract_bottom_screen((const uint8_t*)frame, MAX_IN_VIDEO_SIZE, format, stride, region_x, region_y, device.base_rotation, picture))
+			mirror.submit_frame(picture);
+	}
+	if(mirror.wants_top_frame()) {
+		int top_x = device.top_screen_x, top_y = device.top_screen_y;
+		// Only one eye is sent in 3D
+		if(enabled_3d && (!interleaved) && (!device.is_second_top_screen_right)) {
+			top_x = device.second_top_screen_x;
+			top_y = device.second_top_screen_y;
+		}
+		// Stored turned by a quarter: x and y are swapped, and interleaved screen columns are stored rows
+		if(vertical)
+			std::swap(top_x, top_y);
+		static uint16_t top_picture[BMP_TOP_WIDTH * BMP_TOP_HEIGHT];
+		if(ir::mirror_extract_screen((const uint8_t*)frame, MAX_IN_VIDEO_SIZE, format, stride, top_x, top_y, device.base_rotation, BMP_TOP_WIDTH, BMP_TOP_HEIGHT, (interleaved && !vertical) ? 2 : 1, (interleaved && vertical) ? 2 : 1, top_picture))
+			mirror.submit_top_frame(top_picture);
+	}
 }
 
 static std::vector<ctl::Result> apply_external_settings(const std::vector<ctl::Setting> &settings, FrontendData *frontend_data, AudioData *audio_data, CaptureStatus *capture_status, ir::Manager &ir_manager) {
@@ -942,7 +980,7 @@ static int run_update_settings_client(int argc, char **argv) {
 	return code;
 }
 
-static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data, override_all_data &override_data, volatile bool* can_do_output) {
+static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data, override_all_data &override_data, volatile bool* can_do_output, ir::BottomMirror &bottom_mirror, ir::MicOutput &mic_output) {
 	VideoOutputData *out_buf;
 	double last_frame_time = 0.0;
 	FrontendData frontend_data;
@@ -975,9 +1013,7 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 	if(ir::motion_backend_available())
 		ir_manager.set_motion_source(ir::poll_motion_sdl, ir::close_motion_sdl, ir::configure_motion_sdl);
 	ir_manager.start();
-	// Sends the bottom screen to a second 3DS if the settings say so (settings are in input_redirection.cfg)
-	ir::MicOutput mic_output; // Declared first: it has to outlive the mirror thread
-	ir::BottomMirror bottom_mirror;
+	// Sends the screens (and audio) to a second 3DS or an Android device if the settings say so (settings are in input_redirection.cfg)
 	bottom_mirror.set_mic_sink([&mic_output](const std::string &device, const int16_t *samples, size_t count, uint32_t rate) {
 		mic_output.push(device, samples, count, rate);
 	});
@@ -1097,8 +1133,8 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 						bool conversion_success = convertVideoToOutput(out_buf, endianness, data_buffer, &capture_data->status, frontend_data.display_data.interleaved_3d);
 						if(!conversion_success)
 							UpdateOutText(out_text_data, "", "Video conversion failed...", TEXT_KIND_NORMAL);
-						else if(bottom_mirror.wants_frame())
-							submit_bottom_mirror_frame(bottom_mirror, &capture_data->status, out_buf, video_data_type);
+						else if(bottom_mirror.wants_frame() || bottom_mirror.wants_top_frame())
+							submit_mirror_frames(bottom_mirror, &capture_data->status, out_buf, video_data_type, frontend_data.display_data.interleaved_3d);
 					}
 					last_valid_frame_time = std::chrono::high_resolution_clock::now();
 					no_data_consecutive = 0;
@@ -1628,11 +1664,14 @@ int main(int argc, char **argv) {
 	capture_init();
 
 	std::thread capture_thread(captureCall, capture_data);
+	// Used by both the audio and the video thread. MicOutput first: it has to outlive the mirror thread
+	ir::MicOutput mic_output;
+	ir::BottomMirror bottom_mirror;
 	std::thread audio_thread;
 	if(!override_data.no_audio)
-		audio_thread = std::thread(soundCall, &audio_data, capture_data, &can_do_output);
+		audio_thread = std::thread(soundCall, &audio_data, capture_data, &can_do_output, &bottom_mirror);
 
-	int ret_val = mainVideoOutputCall(&audio_data, capture_data, override_data, &can_do_output);
+	int ret_val = mainVideoOutputCall(&audio_data, capture_data, override_data, &can_do_output, bottom_mirror, mic_output);
 	if(!override_data.no_audio)
 		audio_thread.join();
 	capture_thread.join();

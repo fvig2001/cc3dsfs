@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "BottomMirrorProtocol.h"
 #include "InputRedirection.hpp"
@@ -51,6 +52,10 @@ void mirror_bottom_region(int base_rotation, int bot_x, int bot_y, int &region_x
 // frame_pixels is the number of pixels the frame buffer holds. Returns false if the region doesn't fit in it.
 bool mirror_extract_bottom_screen(const uint8_t *frame, size_t frame_pixels, MirrorPixelFormat format, int stride, int region_x, int region_y, int base_rotation, uint16_t out[BMP_WIDTH * BMP_HEIGHT]);
 
+// Same, for any screen: out receives width x height upright pixels. col_step/row_step skip stored columns/rows,
+// which is how one eye of an interleaved 3D picture is taken.
+bool mirror_extract_screen(const uint8_t *frame, size_t frame_pixels, MirrorPixelFormat format, int stride, int region_x, int region_y, int base_rotation, int width, int height, int col_step, int row_step, uint16_t *out);
+
 enum class MirrorStatus {
 	WAITING,        // No slave 3DS connected: waiting for one to ask
 	NO_HOST_SET,    // Nothing can connect: the automatic slave address is off and no address is set
@@ -74,51 +79,73 @@ public:
 
 	// Called by the thread that converts the captured frames. When it returns true, a picture is needed: build it
 	// (mirror_extract_bottom_screen) from the frame at hand and pass it to submit_frame(). A cheap atomic read.
-	bool wants_frame() const { return this->frame_wanted.load(); }
+	bool wants_frame() const { return this->bottom.wanted.load(); }
 	// pixels: 320x240 RGB565 values, upright, row by row. Ownership stays with the caller.
-	void submit_frame(const uint16_t *pixels);
+	void submit_frame(const uint16_t *pixels) { this->submit(this->bottom, pixels); }
+	// Same for the top screen (400x240), only asked for by clients which request it
+	bool wants_top_frame() const { return this->top.wanted.load(); }
+	void submit_top_frame(const uint16_t *pixels) { this->submit(this->top, pixels); }
+	// Captured audio: interleaved stereo, count is the number of int16 values. Called by the audio thread.
+	bool wants_audio() const { return this->audio_wanted.load(); }
+	void submit_audio(const int16_t *samples, size_t count, uint32_t sample_rate);
 
 	MirrorStatus get_status() const;
 	// Something worth telling the user (a 3DS became the slave): returns true once per message
 	bool consume_notice(std::string &text);
 	// Time between two groups of fragments, in microseconds. It grows when the 3DS keeps asking for fragments again (the
 	// link can't take that speed) and shrinks back when it stops.
-	int get_burst_period_us() const { return this->burst_period_us.load(); }
+	int get_burst_period_us() const { return this->bottom.burst_period_us.load(); }
 	// Returns true (once) if the status changed since the last call, and fills in the new text.
 	bool consume_status_change(MirrorStatus &new_status, std::string &text);
 	static std::string status_text(MirrorStatus status, const std::string &ip);
 
 private:
+	// One screen being sent. Each has its own sending thread, so one doesn't slow the other down.
+	struct ScreenStream {
+		ScreenStream(int width, int height, uint8_t fragment_type) : width(width), height(height), fragment_type(fragment_type), frame_bytes((size_t)width * height * BMP_BYTES_PER_PIXEL), picture_bytes(frame_bytes.size()) {}
+		const int width, height;
+		const uint8_t fragment_type;
+		std::atomic<bool> wanted{false};
+		std::atomic<int> burst_period_us{3000};
+		// Everything below is guarded by mtx
+		std::vector<uint8_t> frame_bytes;   // Written by submit(), little endian
+		bool frame_ready = false;
+		std::vector<uint8_t> picture_bytes; // The picture being sent (or last sent, to repair it)
+		uint32_t picture_id = 0;
+		bool have_picture = false;
+		bool send_pending = false;          // A whole new picture
+		bool resend_pending = false;        // Only the fragments in resend_missing
+		uint8_t resend_missing[16] = {0};
+		bool sending = false;
+		std::chrono::steady_clock::time_point hold_until{}; // No new picture before this: repairs may still be asked for
+		std::condition_variable send_cv;
+		std::thread sender;
+		// Only used by the listening thread
+		std::chrono::steady_clock::time_point next_due{}, wanted_since{};
+		int missing_in_picture = 0;         // Fragments asked for again since the last picture was handed over
+	};
+
 	void thread_main();   // Listens: requests, inputs of the 3DS, repair requests; decides when a picture is due
-	void sender_main();   // Sends pictures and repairs (slow: a picture takes about 200 ms)
+	void sender_main(ScreenStream &stream); // Sends pictures and repairs
+	void submit(ScreenStream &stream, const uint16_t *pixels);
+	void schedule(ScreenStream &stream, bool enabled, std::chrono::steady_clock::time_point now, int interval_ms);
+	void repair(ScreenStream &stream, uint32_t frame_id, const uint8_t missing[16]);
 
 	Manager *manager = nullptr;
 	MicSink mic_sink;
 	std::thread worker;
-	std::thread sender;
 	std::atomic<bool> running{false};
-	std::atomic<bool> frame_wanted{false};
-	std::atomic<int> burst_period_us{3000};
 	std::atomic<bool> jpeg_peer{false}; // The receiver can decode JPEG pictures
 	std::atomic<bool> fast_peer{false}; // The receiver asked for fast pacing (not a 3DS)
-	std::atomic<long long> shared_socket{-1}; // The socket of the listening thread, also used by the sending thread
+	std::atomic<bool> audio_wanted{false};
+	std::atomic<long long> shared_socket{-1}; // The socket of the listening thread, also used by the sending threads
 
 	mutable std::mutex mtx;
-	// Written by submit_frame, read by the thread. frame_bytes is the picture as little endian bytes.
-	uint8_t frame_bytes[BMP_FRAME_BYTES];
-	bool frame_ready = false;
-	// The picture being sent (or last sent, to repair it) and what the sending thread has to do with it
-	std::condition_variable send_cv;
-	uint8_t picture_bytes[BMP_FRAME_BYTES];
-	uint32_t picture_id = 0;
-	bool have_picture = false;
-	bool send_pending = false;     // A whole new picture
-	bool resend_pending = false;   // Only the fragments in resend_missing
-	uint8_t resend_missing[16];
-	bool sending = false;
+	ScreenStream bottom{BMP_WIDTH, BMP_HEIGHT, BMP_TYPE_FRAGMENT};
+	ScreenStream top{BMP_TOP_WIDTH, BMP_TOP_HEIGHT, BMP_TYPE_TOP_FRAGMENT};
+	uint32_t audio_seq = 0;
 	uint32_t peer_address_be = 0;
 	uint16_t peer_port_be = 0;
-	std::chrono::steady_clock::time_point hold_until{}; // No new picture before this: the 3DS may still ask for repairs
 	std::string notice;
 	MirrorStatus status = MirrorStatus::WAITING;
 	MirrorStatus last_reported_status = MirrorStatus::WAITING;

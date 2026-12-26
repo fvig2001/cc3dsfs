@@ -24,6 +24,19 @@
  * sends it, and every packet holds the complete state, so two senders aimed at the same 3DS overwrite each other.
  * When the 3DS stops (it says BYE, or just stops asking), cc3dsfs resumes by itself.
  *
+ * Optional extras, asked for with bits of the REQUEST's reserved u16 (+6). A client that sends 0 there gets
+ * exactly what it got before: the bottom screen only.
+ *   BMP_REQ_FAST       fast pacing            BMP_REQ_JPEG       can decode JPEG pictures
+ *   BMP_REQ_TOP        also send the top screen (needs FAST and JPEG)
+ *   BMP_REQ_AUDIO      also send the captured audio
+ *   BMP_REQ_NO_BOTTOM  don't send the bottom screen
+ * TOP_FRAGMENT PC -> client  same layout as FRAGMENT, width 400, height 240, always JPEG (format 1),
+ *                            at most BMP_FRAGMENTS_PER_FRAME fragments. frame_id counts separately.
+ * TOP_NACK  client -> PC     same layout as NACK, for TOP_FRAGMENT pictures.
+ * AUDIO     PC -> client     common header +
+ *   +8  u32 seq            +12 u32 sample_rate      +16 u16 frames     +18 u16 channels (2)
+ *   +20 frames x (s16 left, s16 right). Never sent again if lost.
+ *
  * All integers are little endian.
  *
  * Common header (8 bytes)
@@ -90,6 +103,18 @@ extern "C" {
 #define BMP_TYPE_PAD              6   /* client -> PC, 14 bytes: +8 u8 bit0 L3 bit1 R3, +10 s16 rx, +12 s16 ry (up = +) */
 #define BMP_TYPE_STATE            7   /* PC -> client, 14 bytes: +8 u8 bit0 mouse on, bit1 touching, bit2 motion off, +10 u16 x, +12 u16 y */
 #define BMP_TYPE_MIC              8   /* client -> PC: +8 u32 seq, +12 u16 sample_rate, +14 u16 count, +16 count x s16 mono */
+#define BMP_TYPE_TOP_FRAGMENT     9
+#define BMP_TYPE_TOP_NACK         10
+#define BMP_TYPE_AUDIO            11
+#define BMP_REQ_FAST              1
+#define BMP_REQ_JPEG              2
+#define BMP_REQ_TOP               4
+#define BMP_REQ_AUDIO             8
+#define BMP_REQ_NO_BOTTOM         16
+#define BMP_TOP_WIDTH             400
+#define BMP_TOP_HEIGHT            240
+#define BMP_AUDIO_HEADER_SIZE     20
+#define BMP_AUDIO_MAX_FRAMES      300    /* 1200 bytes of stereo s16 */
 #define BMP_MIC_HEADER_SIZE       16
 #define BMP_MIC_MAX_SAMPLES       640
 
@@ -186,7 +211,7 @@ static inline int bmp_packet_type(const uint8_t *buf, size_t len)
         return 0;
     if (buf[4] != BMP_VERSION)
         return 0;
-    if (buf[5] < BMP_TYPE_REQUEST || buf[5] > BMP_TYPE_MIC)
+    if (buf[5] < BMP_TYPE_REQUEST || buf[5] > BMP_TYPE_AUDIO)
         return 0;
     return buf[5];
 }

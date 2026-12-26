@@ -90,42 +90,46 @@ static inline uint16_t read_pixel_rgb565(const uint8_t *frame, size_t index, Mir
 }
 
 bool mirror_extract_bottom_screen(const uint8_t *frame, size_t frame_pixels, MirrorPixelFormat format, int stride, int region_x, int region_y, int base_rotation, uint16_t out[BMP_WIDTH * BMP_HEIGHT]) {
+	return mirror_extract_screen(frame, frame_pixels, format, stride, region_x, region_y, base_rotation, BMP_WIDTH, BMP_HEIGHT, 1, 1, out);
+}
+
+bool mirror_extract_screen(const uint8_t *frame, size_t frame_pixels, MirrorPixelFormat format, int stride, int region_x, int region_y, int base_rotation, int width, int height, int col_step, int row_step, uint16_t *out) {
 	const int rotation = ((base_rotation % 360) + 360) % 360;
 	if((rotation != 0) && (rotation != 90) && (rotation != 180) && (rotation != 270))
 		return false;
 	const bool vertical = (rotation == 90) || (rotation == 270);
-	const int region_width = vertical ? BMP_HEIGHT : BMP_WIDTH;
-	const int region_height = vertical ? BMP_WIDTH : BMP_HEIGHT;
+	const int region_width = vertical ? height : width;
+	const int region_height = vertical ? width : height;
 	if((frame == NULL) || (stride <= 0) || (region_x < 0) || (region_y < 0))
 		return false;
-	if((region_x + region_width > stride) || ((size_t)(region_y + region_height) * (size_t)stride > frame_pixels))
+	if((region_x + (region_width - 1) * col_step + 1 > stride) || ((size_t)(region_y + (region_height - 1) * row_step + 1) * (size_t)stride > frame_pixels))
 		return false;
 
 	// The windows draw the stored picture turned by -rotation (counter clockwise). That gives, for the pixel (x, y) of
 	// the upright picture, the position (bx, by) it is stored at inside the region.
-	for(int y = 0; y < BMP_HEIGHT; y++) {
-		for(int x = 0; x < BMP_WIDTH; x++) {
+	for(int y = 0; y < height; y++) {
+		for(int x = 0; x < width; x++) {
 			int bx, by;
 			switch(rotation) {
 				case 90:
-					bx = (BMP_HEIGHT - 1) - y;
+					bx = (height - 1) - y;
 					by = x;
 					break;
 				case 180:
-					bx = (BMP_WIDTH - 1) - x;
-					by = (BMP_HEIGHT - 1) - y;
+					bx = (width - 1) - x;
+					by = (height - 1) - y;
 					break;
 				case 270:
 					bx = y;
-					by = (BMP_WIDTH - 1) - x;
+					by = (width - 1) - x;
 					break;
 				default:
 					bx = x;
 					by = y;
 					break;
 			}
-			const size_t index = (size_t)(region_y + by) * (size_t)stride + (size_t)(region_x + bx);
-			out[y * BMP_WIDTH + x] = read_pixel_rgb565(frame, index, format);
+			const size_t index = (size_t)(region_y + by * row_step) * (size_t)stride + (size_t)(region_x + bx * col_step);
+			out[y * width + x] = read_pixel_rgb565(frame, index, format);
 		}
 	}
 	return true;
@@ -220,7 +224,7 @@ static bool send_datagram(mirror_socket_t sock, const sockaddr_in &peer, const u
 
 // Sends the fragments of a picture. all = every fragment, otherwise only the ones set in missing[16]. Returns false if
 // the 3DS can't be reached (the rest is dropped).
-static bool send_fragments(mirror_socket_t sock, const sockaddr_in &peer, uint32_t frame_id, const uint8_t *bytes, bool all, const uint8_t missing[16], std::chrono::microseconds burst_period, int per_burst, size_t total, uint8_t format) {
+static bool send_fragments(mirror_socket_t sock, const sockaddr_in &peer, uint32_t frame_id, const uint8_t *bytes, bool all, const uint8_t missing[16], std::chrono::microseconds burst_period, int per_burst, size_t total, uint8_t format, uint8_t type, int width, int height) {
 	const int count = (int)((total + BMP_FRAGMENT_PAYLOAD - 1) / BMP_FRAGMENT_PAYLOAD);
 	uint8_t packet[BMP_MAX_PACKET_SIZE];
 	mirror_clock::time_point next_burst = mirror_clock::now() + burst_period;
@@ -234,11 +238,12 @@ static bool send_fragments(mirror_socket_t sock, const sockaddr_in &peer, uint32
 		fragment.frame_id = frame_id;
 		fragment.index = (uint16_t)index;
 		fragment.count = (uint16_t)count;
-		fragment.width = BMP_WIDTH;
-		fragment.height = BMP_HEIGHT;
+		fragment.width = (uint16_t)width;
+		fragment.height = (uint16_t)height;
 		fragment.format = format;
 		fragment.payload_len = (uint16_t)length;
 		bmp_write_fragment_header(packet, &fragment);
+		packet[5] = type;
 		memcpy(packet + BMP_FRAGMENT_HEADER_SIZE, bytes + offset, length);
 		if(!send_datagram(sock, peer, packet, (int)(BMP_FRAGMENT_HEADER_SIZE + length)))
 			return false;
@@ -277,11 +282,7 @@ static bool resolve_slave(const std::string &host, uint32_t &address_be) {
 // BottomMirror
 // ---------------------------------------------------------------------------
 
-BottomMirror::BottomMirror() {
-	memset(this->frame_bytes, 0, sizeof(this->frame_bytes));
-	memset(this->picture_bytes, 0, sizeof(this->picture_bytes));
-	memset(this->resend_missing, 0, sizeof(this->resend_missing));
-}
+BottomMirror::BottomMirror() {}
 
 BottomMirror::~BottomMirror() {
 	this->stop();
@@ -293,29 +294,60 @@ void BottomMirror::start(Manager *manager) {
 	this->manager = manager;
 	this->running = true;
 	this->worker = std::thread(&BottomMirror::thread_main, this);
-	this->sender = std::thread(&BottomMirror::sender_main, this);
+	this->bottom.sender = std::thread(&BottomMirror::sender_main, this, std::ref(this->bottom));
+	this->top.sender = std::thread(&BottomMirror::sender_main, this, std::ref(this->top));
 }
 
 void BottomMirror::stop() {
 	if(!this->running.exchange(false))
 		return;
-	this->send_cv.notify_all();
 	if(this->worker.joinable())
 		this->worker.join();
-	if(this->sender.joinable())
-		this->sender.join();
-	this->frame_wanted = false;
+	for(ScreenStream *stream : {&this->bottom, &this->top}) {
+		stream->send_cv.notify_all();
+		if(stream->sender.joinable())
+			stream->sender.join();
+		stream->wanted = false;
+	}
 }
 
-void BottomMirror::submit_frame(const uint16_t *pixels) {
+void BottomMirror::submit(ScreenStream &stream, const uint16_t *pixels) {
 	std::lock_guard<std::mutex> lock(this->mtx);
 	// Always little endian on the wire, whatever this machine is
-	for(int i = 0; i < BMP_WIDTH * BMP_HEIGHT; i++) {
-		this->frame_bytes[i * 2] = (uint8_t)(pixels[i] & 0xFF);
-		this->frame_bytes[i * 2 + 1] = (uint8_t)(pixels[i] >> 8);
+	for(int i = 0; i < stream.width * stream.height; i++) {
+		stream.frame_bytes[i * 2] = (uint8_t)(pixels[i] & 0xFF);
+		stream.frame_bytes[i * 2 + 1] = (uint8_t)(pixels[i] >> 8);
 	}
-	this->frame_ready = true;
-	this->frame_wanted = false;
+	stream.frame_ready = true;
+	stream.wanted = false;
+}
+
+void BottomMirror::submit_audio(const int16_t *samples, size_t count, uint32_t sample_rate) {
+	if(!this->audio_wanted.load())
+		return;
+	std::lock_guard<std::mutex> lock(this->mtx);
+	const mirror_socket_t sock = (mirror_socket_t)this->shared_socket.load();
+	if((!this->audio_wanted.load()) || (sock == MIRROR_INVALID_SOCK))
+		return;
+	sockaddr_in peer;
+	memset(&peer, 0, sizeof(peer));
+	peer.sin_family = AF_INET;
+	peer.sin_addr.s_addr = this->peer_address_be;
+	peer.sin_port = this->peer_port_be;
+	uint8_t packet[BMP_AUDIO_HEADER_SIZE + BMP_AUDIO_MAX_FRAMES * 4];
+	for(size_t done = 0; done + 1 < count;) {
+		const size_t frames = std::min((count - done) / 2, (size_t)BMP_AUDIO_MAX_FRAMES);
+		bmp_write_common(packet, BMP_TYPE_AUDIO);
+		bmp_put32(packet + 8, ++this->audio_seq);
+		bmp_put32(packet + 12, sample_rate);
+		bmp_put16(packet + 16, (uint16_t)frames);
+		bmp_put16(packet + 18, 2);
+		for(size_t i = 0; i < frames * 2; i++)
+			bmp_put16(packet + BMP_AUDIO_HEADER_SIZE + i * 2, (uint16_t)samples[done + i]);
+		// Late audio is useless: no retry, this thread must not be held up
+		sendto(sock, (const char*)packet, (int)(BMP_AUDIO_HEADER_SIZE + frames * 4), 0, (const sockaddr*)&peer, sizeof(peer));
+		done += frames * 2;
+	}
 }
 
 MirrorStatus BottomMirror::get_status() const {
@@ -361,15 +393,15 @@ bool BottomMirror::consume_status_change(MirrorStatus &new_status, std::string &
 // Sends pictures (and repairs) to the 3DS. It is a thread of its own because a picture takes a couple of hundred
 // milliseconds to send, and the thread that listens (requests, inputs of the 3DS, repair requests) can't wait for that.
 // 320x240 RGB565 (little endian) to JPEG, about a tenth of the size
-static bool encode_jpeg(const uint8_t *src, std::vector<uint8_t> &out) {
-	std::vector<uint8_t> rgba((size_t)BMP_WIDTH * BMP_HEIGHT * 4, 255);
-	for(int i = 0; i < BMP_WIDTH * BMP_HEIGHT; i++) {
+static bool encode_jpeg(const uint8_t *src, int width, int height, std::vector<uint8_t> &out) {
+	std::vector<uint8_t> rgba((size_t)width * height * 4, 255);
+	for(int i = 0; i < width * height; i++) {
 		const unsigned p = src[i * 2] | (src[i * 2 + 1] << 8);
 		rgba[i * 4] = (uint8_t)(((p >> 11) * 255) / 31);
 		rgba[i * 4 + 1] = (uint8_t)((((p >> 5) & 63) * 255) / 63);
 		rgba[i * 4 + 2] = (uint8_t)(((p & 31) * 255) / 31);
 	}
-	const sf::Image image(sf::Vector2u(BMP_WIDTH, BMP_HEIGHT), rgba.data());
+	const sf::Image image(sf::Vector2u(width, height), rgba.data());
 	const auto encoded = image.saveToMemory("jpg");
 	if((!encoded) || encoded->empty() || (encoded->size() > BMP_FRAME_BYTES))
 		return false;
@@ -377,13 +409,13 @@ static bool encode_jpeg(const uint8_t *src, std::vector<uint8_t> &out) {
 	return true;
 }
 
-void BottomMirror::sender_main() {
+void BottomMirror::sender_main(ScreenStream &stream) {
 	std::vector<uint8_t> wire, previous; // What goes out, and the pixels it was made from
 	uint8_t format = BMP_FORMAT_RGB565;
 	mirror_clock::time_point last_full{};
 	std::unique_lock<std::mutex> lock(this->mtx);
 	while(this->running.load()) {
-		this->send_cv.wait(lock, [this]{ return (!this->running.load()) || this->send_pending || this->resend_pending; });
+		stream.send_cv.wait(lock, [this, &stream]{ return (!this->running.load()) || stream.send_pending || stream.resend_pending; });
 		if(!this->running.load())
 			break;
 		const mirror_socket_t sock = (mirror_socket_t)this->shared_socket.load();
@@ -396,52 +428,110 @@ void BottomMirror::sender_main() {
 		bool all = false;
 		int repaired = 0;
 		uint8_t missing[16];
-		const uint32_t frame_id = this->picture_id;
-		if(this->send_pending) {
+		const uint32_t frame_id = stream.picture_id;
+		if(stream.send_pending) {
 			all = true;
 			memset(missing, 0, sizeof(missing));
-			this->send_pending = false;
-			this->resend_pending = false; // Everything is sent anyway
-			memset(this->resend_missing, 0, sizeof(this->resend_missing));
+			stream.send_pending = false;
+			stream.resend_pending = false; // Everything is sent anyway
+			memset(stream.resend_missing, 0, sizeof(stream.resend_missing));
 		}
 		else {
-			memcpy(missing, this->resend_missing, sizeof(missing));
-			memset(this->resend_missing, 0, sizeof(this->resend_missing));
-			this->resend_pending = false;
+			memcpy(missing, stream.resend_missing, sizeof(missing));
+			memset(stream.resend_missing, 0, sizeof(stream.resend_missing));
+			stream.resend_pending = false;
 			for(int i = 0; i < BMP_FRAGMENTS_PER_FRAME; i++)
 				repaired += (missing[i >> 3] >> (i & 7)) & 1;
 		}
-		const std::chrono::microseconds burst_period(this->burst_period_us.load());
-		this->sending = true;
+		const std::chrono::microseconds burst_period(stream.burst_period_us.load());
+		stream.sending = true;
 		const bool fast = this->fast_peer.load();
 		lock.unlock();
 		if(sock != MIRROR_INVALID_SOCK)
 			{
 			// An unchanged picture is only repeated 5 times a second
 			const bool jpeg = this->jpeg_peer.load();
-			const bool same = all && jpeg && (previous.size() == BMP_FRAME_BYTES) && (memcmp(previous.data(), this->picture_bytes, BMP_FRAME_BYTES) == 0);
+			const bool same = all && jpeg && (previous.size() == stream.picture_bytes.size()) && (memcmp(previous.data(), stream.picture_bytes.data(), previous.size()) == 0);
 			if(same && (mirror_clock::now() - last_full < std::chrono::milliseconds(200)))
 				std::this_thread::sleep_for(std::chrono::milliseconds(8));
 			else {
 				if(all) {
-					previous.assign(this->picture_bytes, this->picture_bytes + BMP_FRAME_BYTES);
-					format = (jpeg && encode_jpeg(this->picture_bytes, wire)) ? 1 : BMP_FORMAT_RGB565;
-					if(format == BMP_FORMAT_RGB565)
-						wire = previous;
+					previous = stream.picture_bytes;
+					format = (jpeg && encode_jpeg(previous.data(), stream.width, stream.height, wire)) ? 1 : BMP_FORMAT_RGB565;
+					if(format == BMP_FORMAT_RGB565) {
+						// Only the bottom screen fits the raw format
+						if(stream.fragment_type == BMP_TYPE_FRAGMENT)
+							wire = previous;
+						else
+							wire.clear();
+					}
 					last_full = mirror_clock::now();
 				}
 				if(!wire.empty())
-					send_fragments(sock, peer, frame_id, wire.data(), all, missing, burst_period, fast ? FAST_FRAGMENTS_PER_BURST : FRAGMENTS_PER_BURST, wire.size(), format);
+					send_fragments(sock, peer, frame_id, wire.data(), all, missing, burst_period, fast ? FAST_FRAGMENTS_PER_BURST : FRAGMENTS_PER_BURST, wire.size(), format, stream.fragment_type, stream.width, stream.height);
 			}
 		}
 		lock.lock();
-		this->sending = false;
+		stream.sending = false;
 		// Time for the 3DS to ask for what it didn't get before the next picture makes it give up on this one. After a
 		// repair, the 3DS waits for it to arrive before it asks again: the next picture must wait for that too.
 		const auto hold_end = mirror_clock::now() + std::chrono::milliseconds(all ? (fast ? FAST_HOLD_MS : BMP_REPAIR_HOLD_MS) : (fast ? FAST_HOLD_NACK_MS + repaired / 4 : BMP_REPAIR_HOLD_NACK_MS + BMP_REPAIR_HOLD_PER_FRAGMENT_MS * repaired));
-		if(hold_end > this->hold_until)
-			this->hold_until = hold_end;
+		if(hold_end > stream.hold_until)
+			stream.hold_until = hold_end;
 	}
+}
+
+// Hands the picture that is ready to the sending thread, or asks for a new one when it is time
+void BottomMirror::schedule(ScreenStream &stream, bool enabled, std::chrono::steady_clock::time_point now, int interval_ms) {
+	std::lock_guard<std::mutex> lock(this->mtx);
+	if(!enabled) {
+		stream.wanted = false;
+		stream.frame_ready = false;
+		stream.next_due = now;
+		return;
+	}
+	const bool busy = stream.send_pending || stream.sending || stream.resend_pending;
+	if(stream.frame_ready && !busy && (now >= stream.hold_until)) {
+		// The sending thread has its own copy, so the next one can be prepared meanwhile
+		stream.picture_bytes = stream.frame_bytes;
+		stream.frame_ready = false;
+		stream.picture_id++;
+		stream.have_picture = true;
+		// Many repairs for the last picture: the link can't take this speed. Whole pictures: it can take a bit more.
+		int period = stream.burst_period_us.load();
+		if(stream.missing_in_picture > REPAIRS_THAT_MEAN_TOO_FAST)
+			period = std::min(this->fast_peer.load() ? FAST_BURST_PERIOD_MAX_US : BURST_PERIOD_MAX_US, period * 3 / 2);
+		else if(stream.missing_in_picture == 0)
+			period = std::max(this->fast_peer.load() ? FAST_BURST_PERIOD_MIN_US : BURST_PERIOD_MIN_US, period * 9 / 10);
+		stream.burst_period_us = period;
+		stream.missing_in_picture = 0;
+		stream.send_pending = true;
+		// The interval counts from the start of the previous picture; a slow link just sends back to back
+		stream.next_due = now + std::chrono::milliseconds(interval_ms);
+		stream.send_cv.notify_one();
+	}
+	else if(!stream.wanted.load() && !stream.frame_ready && !busy && (now >= stream.next_due) && (now >= stream.hold_until)) {
+		stream.wanted_since = now;
+		stream.wanted = true;
+	}
+}
+
+void BottomMirror::repair(ScreenStream &stream, uint32_t frame_id, const uint8_t missing[16]) {
+	std::lock_guard<std::mutex> lock(this->mtx);
+	if((!stream.have_picture) || (frame_id != stream.picture_id) || stream.send_pending)
+		return;
+	int asked = 0;
+	for(int i = 0; i < BMP_FRAGMENTS_PER_FRAME; i++)
+		asked += (missing[i >> 3] >> (i & 7)) & 1;
+	for(int i = 0; i < 16; i++)
+		stream.resend_missing[i] |= missing[i];
+	stream.resend_pending = true;
+	// No new picture until the repair has had time to arrive (the receiver asks again only after that)
+	const auto hold_end = mirror_clock::now() + std::chrono::milliseconds(this->fast_peer.load() ? FAST_HOLD_NACK_MS + asked / 4 : BMP_REPAIR_HOLD_NACK_MS + BMP_REPAIR_HOLD_PER_FRAGMENT_MS * asked);
+	if(hold_end > stream.hold_until)
+		stream.hold_until = hold_end;
+	stream.missing_in_picture += asked;
+	stream.send_cv.notify_one();
 }
 
 void BottomMirror::thread_main() {
@@ -460,13 +550,10 @@ void BottomMirror::thread_main() {
 	mirror_clock::time_point last_request{};
 
 	bool slave_paused_input = false; // What this thread last told the manager
+	uint8_t peer_flags = 0;          // BMP_REQ_* of the last request
 
-	mirror_clock::time_point next_due = mirror_clock::now();
-	mirror_clock::time_point wanted_since{};
-	uint32_t frame_id = 0;
 	uint8_t last_state[14] = {0};
 	mirror_clock::time_point last_state_time{};
-	int missing_in_picture = 0; // Fragments the 3DS asked for again since the last picture was handed over
 
 	while(this->running.load()) {
 		Config cfg = this->manager->get_config();
@@ -508,7 +595,8 @@ void BottomMirror::thread_main() {
 
 		// Wait for something to arrive, but not long if a picture is due or being waited for
 		int timeout_ms = 50;
-		if(this->frame_wanted.load())
+		const auto next_due = std::min(this->bottom.next_due, (peer_flags & BMP_REQ_TOP) ? this->top.next_due : this->bottom.next_due);
+		if(this->bottom.wanted.load() || this->top.wanted.load())
 			timeout_ms = 2;
 		else if(have_request && (next_due > now))
 			timeout_ms = (int)std::max<long long>(1, std::min<long long>(50, std::chrono::duration_cast<std::chrono::milliseconds>(next_due - now).count()));
@@ -570,7 +658,7 @@ void BottomMirror::thread_main() {
 						reply.interval_ms = (uint16_t)std::min(std::max(cfg.mirror_interval_ms, MIN_MIRROR_INTERVAL_MS), MAX_MIRROR_INTERVAL_MS);
 						reply.width = BMP_WIDTH;
 						reply.height = BMP_HEIGHT;
-						const bool no_video = this->frame_wanted.load() && (mirror_clock::now() - wanted_since > NO_VIDEO_AFTER);
+						const bool no_video = (this->bottom.wanted.load() && (mirror_clock::now() - this->bottom.wanted_since > NO_VIDEO_AFTER)) || (this->top.wanted.load() && (mirror_clock::now() - this->top.wanted_since > NO_VIDEO_AFTER));
 						if(!is_slave)
 							reply.state = BMP_STATE_IP_MISMATCH;
 						else if(no_video)
@@ -582,10 +670,16 @@ void BottomMirror::thread_main() {
 						sendto(sock, (const char*)out, BMP_REPLY_SIZE, 0, (const sockaddr*)&from, sizeof(from));
 						if(is_slave) {
 							peer = from;
-							const bool fast = (buffer[6] & 1) != 0;
-							this->jpeg_peer = (buffer[6] & 2) != 0;
-							if(this->fast_peer.exchange(fast) != fast)
-								this->burst_period_us = fast ? FAST_BURST_PERIOD_MIN_US : BURST_PERIOD_MIN_US;
+							peer_flags = buffer[6];
+							const bool fast = (peer_flags & BMP_REQ_FAST) != 0;
+							this->jpeg_peer = (peer_flags & BMP_REQ_JPEG) != 0;
+							if(this->fast_peer.exchange(fast) != fast) {
+								this->bottom.burst_period_us = fast ? FAST_BURST_PERIOD_MIN_US : BURST_PERIOD_MIN_US;
+								this->top.burst_period_us = this->bottom.burst_period_us.load();
+							}
+							std::lock_guard<std::mutex> lock(this->mtx);
+							this->peer_address_be = peer.sin_addr.s_addr;
+							this->peer_port_be = peer.sin_port;
 							have_request = true;
 							last_request = mirror_clock::now();
 						}
@@ -609,22 +703,10 @@ void BottomMirror::thread_main() {
 						// The slave is done: this program takes its inputs back at once
 						have_request = false;
 					}
-					else if((type == BMP_TYPE_NACK) && is_slave && bmp_parse_nack(buffer, (size_t)received, &nack_frame, missing)) {
-						std::lock_guard<std::mutex> lock(this->mtx);
-						if(this->have_picture && (nack_frame == this->picture_id) && !this->send_pending) {
-							int asked = 0;
-							for(int i = 0; i < BMP_FRAGMENTS_PER_FRAME; i++)
-								asked += (missing[i >> 3] >> (i & 7)) & 1;
-							for(int i = 0; i < 16; i++)
-								this->resend_missing[i] |= missing[i];
-							this->resend_pending = true;
-							// No new picture until the repair has had time to arrive (the 3DS asks again only after that)
-							const auto hold_end = mirror_clock::now() + std::chrono::milliseconds(this->fast_peer.load() ? FAST_HOLD_NACK_MS + asked / 4 : BMP_REPAIR_HOLD_NACK_MS + BMP_REPAIR_HOLD_PER_FRAGMENT_MS * asked);
-							if(hold_end > this->hold_until)
-								this->hold_until = hold_end;
-							missing_in_picture += asked;
-							this->send_cv.notify_one();
-						}
+					else if(((type == BMP_TYPE_NACK) || (type == BMP_TYPE_TOP_NACK)) && is_slave) {
+						buffer[5] = BMP_TYPE_NACK; // Same layout
+						if(bmp_parse_nack(buffer, (size_t)received, &nack_frame, missing))
+							this->repair((type == BMP_TYPE_NACK) ? this->bottom : this->top, nack_frame, missing);
 					}
 				}
 				FD_ZERO(&readable);
@@ -666,43 +748,12 @@ void BottomMirror::thread_main() {
 			}
 		}
 
-		bool no_video = false;
-		if(connected) {
-			std::lock_guard<std::mutex> lock(this->mtx);
-			const bool busy = this->send_pending || this->sending || this->resend_pending;
-			if(this->frame_ready && !busy && (after >= this->hold_until)) {
-				// A picture to send. The thread that sends has its own copy, so the next one can be prepared meanwhile
-				memcpy(this->picture_bytes, this->frame_bytes, sizeof(this->picture_bytes));
-				this->frame_ready = false;
-				this->picture_id = ++frame_id;
-				this->have_picture = true;
-				// Many repairs for the last picture: the link can't take this speed. Whole pictures: it can take a bit more.
-				int period = this->burst_period_us.load();
-				if(missing_in_picture > REPAIRS_THAT_MEAN_TOO_FAST)
-					period = std::min(this->fast_peer.load() ? FAST_BURST_PERIOD_MAX_US : BURST_PERIOD_MAX_US, period * 3 / 2);
-				else if(missing_in_picture == 0)
-					period = std::max(this->fast_peer.load() ? FAST_BURST_PERIOD_MIN_US : BURST_PERIOD_MIN_US, period * 9 / 10);
-				this->burst_period_us = period;
-				missing_in_picture = 0;
-				this->peer_address_be = peer.sin_addr.s_addr;
-				this->peer_port_be = peer.sin_port;
-				this->send_pending = true;
-				// The interval counts from the start of the previous picture; a slow link just sends back to back
-				next_due = after + std::chrono::milliseconds(interval_ms);
-				this->send_cv.notify_one();
-			}
-			else if(!this->frame_wanted.load() && !this->frame_ready && !busy && (after >= next_due) && (after >= this->hold_until)) {
-				wanted_since = after;
-				this->frame_wanted = true;
-			}
-			no_video = this->frame_wanted.load() && (after - wanted_since > NO_VIDEO_AFTER);
-		}
-		else {
-			this->frame_wanted = false;
-			std::lock_guard<std::mutex> lock(this->mtx);
-			this->frame_ready = false;
-			next_due = after;
-		}
+		const bool send_bottom = connected && !(peer_flags & BMP_REQ_NO_BOTTOM);
+		const bool send_top = connected && (peer_flags & BMP_REQ_TOP) && this->fast_peer.load() && this->jpeg_peer.load();
+		this->audio_wanted = connected && (peer_flags & BMP_REQ_AUDIO);
+		this->schedule(this->bottom, send_bottom, after, interval_ms);
+		this->schedule(this->top, send_top, after, interval_ms);
+		const bool no_video = (this->bottom.wanted.load() && (after - this->bottom.wanted_since > NO_VIDEO_AFTER)) || (this->top.wanted.load() && (after - this->top.wanted_since > NO_VIDEO_AFTER));
 
 		MirrorStatus new_status;
 		if(port_in_use)
@@ -722,17 +773,22 @@ void BottomMirror::thread_main() {
 		}
 	}
 
-	this->frame_wanted = false;
-	this->shared_socket = (long long)MIRROR_INVALID_SOCK;
+	this->bottom.wanted = false;
+	this->top.wanted = false;
+	{
+		// Under the lock, so the audio thread isn't using the socket while it gets closed
+		std::lock_guard<std::mutex> lock(this->mtx);
+		this->audio_wanted = false;
+		this->shared_socket = (long long)MIRROR_INVALID_SOCK;
+	}
 	if(slave_paused_input)
 		this->manager->set_slave_pause(false); // (this program takes its inputs back when it stops)
-	this->send_cv.notify_all();
 	if(sock != MIRROR_INVALID_SOCK) {
 		// Give the sender thread a moment to leave a send in progress
 		for(int i = 0; i < 200; i++) {
 			{
 				std::lock_guard<std::mutex> lock(this->mtx);
-				if(!this->sending)
+				if((!this->bottom.sending) && (!this->top.sending))
 					break;
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(2));
