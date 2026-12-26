@@ -23,6 +23,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -67,6 +68,9 @@ public:
 	// The manager is only used to read the config; it has to outlive this object.
 	void start(Manager *manager);
 	void stop();
+	// Receives the slave's microphone (output device name, mono samples, count, rate). Set before start().
+	using MicSink = std::function<void(const std::string&, const int16_t*, size_t, uint32_t)>;
+	void set_mic_sink(MicSink sink) { this->mic_sink = sink; }
 
 	// Called by the thread that converts the captured frames. When it returns true, a picture is needed: build it
 	// (mirror_extract_bottom_screen) from the frame at hand and pass it to submit_frame(). A cheap atomic read.
@@ -89,6 +93,7 @@ private:
 	void sender_main();   // Sends pictures and repairs (slow: a picture takes about 200 ms)
 
 	Manager *manager = nullptr;
+	MicSink mic_sink;
 	std::thread worker;
 	std::thread sender;
 	std::atomic<bool> running{false};

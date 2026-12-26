@@ -1,4 +1,5 @@
 #include "InputRedirection.hpp"
+#include "MicOutput.hpp"
 #include "BottomMirror.hpp"
 #include "ControlServer.hpp"
 #include <SFML/Audio.hpp>
@@ -975,7 +976,11 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 		ir_manager.set_motion_source(ir::poll_motion_sdl, ir::close_motion_sdl, ir::configure_motion_sdl);
 	ir_manager.start();
 	// Sends the bottom screen to a second 3DS if the settings say so (settings are in input_redirection.cfg)
+	ir::MicOutput mic_output; // Declared first: it has to outlive the mirror thread
 	ir::BottomMirror bottom_mirror;
+	bottom_mirror.set_mic_sink([&mic_output](const std::string &device, const int16_t *samples, size_t count, uint32_t rate) {
+		mic_output.push(device, samples, count, rate);
+	});
 	bottom_mirror.start(&ir_manager);
 	ctl::Server control_server;
 	bool did_first_connection = false;

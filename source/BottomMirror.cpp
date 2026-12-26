@@ -527,7 +527,7 @@ void BottomMirror::thread_main() {
 				const int ready = select((int)sock + 1, &readable, NULL, NULL, &timeout);
 				if(ready <= 0)
 					break;
-				uint8_t buffer[128];
+				uint8_t buffer[BMP_MIC_HEADER_SIZE + BMP_MIC_MAX_SAMPLES * 2];
 				sockaddr_in from;
 #ifdef _WIN32
 				int from_length = sizeof(from);
@@ -594,6 +594,16 @@ void BottomMirror::thread_main() {
 						const float rx = (int16_t)bmp_get16(buffer + 10) / 32767.0f;
 						const float ry = (int16_t)bmp_get16(buffer + 12) / 32767.0f;
 						this->manager->set_remote_pad((buffer[8] & 1) != 0, (buffer[8] & 2) != 0, rx, ry);
+					}
+					else if((type == BMP_TYPE_MIC) && is_slave && this->mic_sink && (received >= BMP_MIC_HEADER_SIZE)) {
+						const uint32_t rate = bmp_get16(buffer + 12);
+						const int count = bmp_get16(buffer + 14);
+						if((rate >= 8000) && (rate <= 48000) && (count > 0) && (count <= BMP_MIC_MAX_SAMPLES) && (received == BMP_MIC_HEADER_SIZE + count * 2)) {
+							int16_t samples[BMP_MIC_MAX_SAMPLES];
+							for(int i = 0; i < count; i++)
+								samples[i] = (int16_t)bmp_get16(buffer + BMP_MIC_HEADER_SIZE + i * 2);
+							this->mic_sink(cfg.mic_output_device, samples, (size_t)count, rate);
+						}
 					}
 					else if((type == BMP_TYPE_BYE) && is_slave && bmp_parse_bye(buffer, (size_t)received, &nonce)) {
 						// The slave is done: this program takes its inputs back at once

@@ -8,6 +8,7 @@
 #include "TextRectangle.hpp"
 #include "sfml_gfx_structs.hpp"
 #include "display_structs.hpp"
+#include "InputRedirection.hpp"
 
 enum InputRedirectionMenuOutAction{
 	IR_MENU_NO_ACTION,
@@ -21,6 +22,11 @@ enum InputRedirectionMenuOutAction{
 	IR_MENU_MIRROR_AUTO_IP,
 	IR_MENU_MIRROR_INTERVAL_DEC,
 	IR_MENU_MIRROR_INTERVAL_INC,
+	IR_MENU_MIC_DEVICE_DEC,
+	IR_MENU_MIC_DEVICE_INC,
+	// One DEC/INC pair per axis, in this order: accel X, Y, Z, gyro X, Y, Z
+	IR_MENU_AXIS_FIRST,
+	IR_MENU_AXIS_LAST = IR_MENU_AXIS_FIRST + 11,
 };
 
 // Main Input Redirection menu: turn it on/off, open the IP address editor and the bottom screen mirror settings.
@@ -28,7 +34,7 @@ class InputRedirectionMenu : public OptionSelectionMenu {
 public:
 	InputRedirectionMenu(TextRectanglePool* text_pool);
 	~InputRedirectionMenu();
-	void prepare(float scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, const std::string &mirror_ip, bool mirror_auto_ip, int mirror_interval_ms);
+	void prepare(float scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, const std::string &mirror_ip, bool mirror_auto_ip, int mirror_interval_ms, const std::string &mic_device, const ir::AxisMap &accel_map, const ir::AxisMap &gyro_map);
 	void insert_data();
 	InputRedirectionMenuOutAction selected_index = InputRedirectionMenuOutAction::IR_MENU_NO_ACTION;
 	void reset_output_option();

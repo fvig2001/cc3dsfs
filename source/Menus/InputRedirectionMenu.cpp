@@ -58,6 +58,24 @@ static const InputRedirectionMenuOptionInfo mirror_interval_option = {
 .out_action = IR_MENU_MIRROR_INTERVAL_DEC,
 .is_inc = true, .dec_str = "-", .inc_str = "+", .inc_out_action = IR_MENU_MIRROR_INTERVAL_INC};
 
+// Audio output for the microphone of the Android client
+static const InputRedirectionMenuOptionInfo mic_device_option = {
+.base_name = "Mic Output", .false_name = "", .is_selectable = true,
+.out_action = IR_MENU_MIC_DEVICE_DEC,
+.is_inc = true, .dec_str = "<", .inc_str = ">", .inc_out_action = IR_MENU_MIC_DEVICE_INC};
+
+// Which controller axis (and direction) feeds each 3DS motion axis
+#define AXIS_OPTION(var, label, n) static const InputRedirectionMenuOptionInfo var = { \
+.base_name = label, .false_name = "", .is_selectable = true, \
+.out_action = (InputRedirectionMenuOutAction)(IR_MENU_AXIS_FIRST + 2 * n), \
+.is_inc = true, .dec_str = "<", .inc_str = ">", .inc_out_action = (InputRedirectionMenuOutAction)(IR_MENU_AXIS_FIRST + 2 * n + 1)};
+AXIS_OPTION(axis_option_0, "Accel X", 0)
+AXIS_OPTION(axis_option_1, "Accel Y", 1)
+AXIS_OPTION(axis_option_2, "Accel Z", 2)
+AXIS_OPTION(axis_option_3, "Gyro X (Roll)", 3)
+AXIS_OPTION(axis_option_4, "Gyro Y (Pitch)", 4)
+AXIS_OPTION(axis_option_5, "Gyro Z (Yaw)", 5)
+
 static const InputRedirectionMenuOptionInfo* pollable_options[] = {
 &toggle_enabled_option,
 &ip_address_option,
@@ -66,6 +84,13 @@ static const InputRedirectionMenuOptionInfo* pollable_options[] = {
 &mirror_ip_option,
 &mirror_auto_ip_option,
 &mirror_interval_option,
+&mic_device_option,
+&axis_option_0,
+&axis_option_1,
+&axis_option_2,
+&axis_option_3,
+&axis_option_4,
+&axis_option_5,
 };
 
 InputRedirectionMenu::InputRedirectionMenu(TextRectanglePool* text_rectangle_pool) : OptionSelectionMenu(){
@@ -138,7 +163,7 @@ std::string InputRedirectionMenu::get_string_option(int index, int action) {
 	return pollable_options[this->options_indexes[index]]->base_name;
 }
 
-void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, const std::string &mirror_ip, bool mirror_auto_ip, int mirror_interval_ms) {
+void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, const std::string &mirror_ip, bool mirror_auto_ip, int mirror_interval_ms, const std::string &mic_device, const ir::AxisMap &accel_map, const ir::AxisMap &gyro_map) {
 	int num_pages = this->get_num_pages();
 	if(this->future_data.page >= num_pages)
 		this->future_data.page = num_pages - 1;
@@ -171,8 +196,22 @@ void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, i
 			case IR_MENU_MIRROR_INTERVAL_DEC:
 				this->labels[index]->setText(this->setTextOptionInt(real_index, mirror_interval_ms));
 				break;
-			default:
+			case IR_MENU_MIC_DEVICE_DEC: {
+				std::string shown = mic_device.empty() ? "System Default" : mic_device;
+				if(shown.size() > 28)
+					shown = shown.substr(0, 26) + "..";
+				this->labels[index]->setText(this->setTextOptionString(real_index, shown));
 				break;
+			}
+			default: {
+				const int axis = (pollable_options[option_index]->out_action - IR_MENU_AXIS_FIRST) / 2;
+				if((pollable_options[option_index]->out_action < IR_MENU_AXIS_FIRST) || (axis >= 6))
+					break;
+				const ir::AxisMap &map = (axis < 3) ? accel_map : gyro_map;
+				const std::string value = std::string(map.sign[axis % 3] < 0 ? "-" : "+") + (char)('X' + map.src[axis % 3]);
+				this->labels[index]->setText(this->setTextOptionString(real_index, value));
+				break;
+			}
 		}
 	}
 

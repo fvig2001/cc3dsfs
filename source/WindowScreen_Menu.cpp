@@ -4,6 +4,7 @@
 #include "SFML/Audio/PlaybackDevice.hpp"
 #include "devicecapture.hpp"
 #include "InputRedirection.hpp"
+#include "MicOutput.hpp"
 
 #define FPS_WINDOW_SIZE 64
 
@@ -1194,6 +1195,36 @@ void WindowScreen::setup_extra_menu(bool reset_data) {
 	}
 }
 
+// Steps through "System Default" followed by every output there is now
+void WindowScreen::input_redirection_mic_device_change(int direction) {
+	if(this->shared_data->ir_manager == NULL)
+		return;
+	ir::Config config = this->shared_data->ir_manager->get_config();
+	std::vector<std::string> devices = ir::MicOutput::list_devices();
+	devices.insert(devices.begin(), "");
+	const int size = (int)devices.size();
+	int index = 0;
+	for(int i = 0; i < size; i++)
+		if(devices[i] == config.mic_output_device)
+			index = i;
+	config.mic_output_device = devices[(index + direction + size) % size];
+	this->input_redirection_apply(config);
+}
+
+// step: 2 * axis (accel X, Y, Z, gyro X, Y, Z) + 0 for previous, 1 for next. Order: +X -X +Y -Y +Z -Z
+void WindowScreen::input_redirection_axis_change(int step) {
+	if(this->shared_data->ir_manager == NULL)
+		return;
+	ir::Config config = this->shared_data->ir_manager->get_config();
+	ir::AxisMap &map = (step / 2 < 3) ? config.accel_map : config.gyro_map;
+	const int axis = (step / 2) % 3;
+	int choice = (map.src[axis] * 2) + (map.sign[axis] < 0 ? 1 : 0);
+	choice = (choice + ((step % 2) ? 1 : 5)) % 6;
+	map.src[axis] = choice / 2;
+	map.sign[axis] = (choice % 2) ? -1 : 1;
+	this->input_redirection_apply(config);
+}
+
 void WindowScreen::setup_input_redirection_menu(bool reset_data) {
 	if(!this->can_setup_menu())
 		return;
@@ -2309,6 +2340,12 @@ void WindowScreen::poll(bool do_everything) {
 					case IR_MENU_MIRROR_INTERVAL_INC:
 						this->input_redirection_mirror_interval_change(1);
 						break;
+					case IR_MENU_MIC_DEVICE_DEC:
+						this->input_redirection_mic_device_change(-1);
+						break;
+					case IR_MENU_MIC_DEVICE_INC:
+						this->input_redirection_mic_device_change(1);
+						break;
 					case IR_MENU_MOUSE_SPEED_DEC:
 						this->input_redirection_mouse_speed_change(-1);
 						break;
@@ -2319,6 +2356,8 @@ void WindowScreen::poll(bool do_everything) {
 						this->input_redirection_mouse_right_click_change();
 						break;
 					default:
+						if((this->input_redirection_menu->selected_index >= IR_MENU_AXIS_FIRST) && (this->input_redirection_menu->selected_index <= IR_MENU_AXIS_LAST))
+							this->input_redirection_axis_change(this->input_redirection_menu->selected_index - IR_MENU_AXIS_FIRST);
 						break;
 				}
 				this->loaded_menu_ptr->reset_output_option();
@@ -3174,7 +3213,7 @@ void WindowScreen::prepare_menu_draws(int view_size_x, int view_size_y) {
 		case INPUT_REDIRECTION_MENU_TYPE:
 			{
 				ir::Config ir_config = (this->shared_data->ir_manager != NULL) ? this->shared_data->ir_manager->get_config() : ir::Config();
-				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip, ir_config.virtual_mouse_speed, ir_config.virtual_mouse_right_click, ir_config.mirror_ip, ir_config.mirror_auto_ip, ir_config.mirror_interval_ms);
+				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip, ir_config.virtual_mouse_speed, ir_config.virtual_mouse_right_click, ir_config.mirror_ip, ir_config.mirror_auto_ip, ir_config.mirror_interval_ms, ir_config.mic_output_device, ir_config.accel_map, ir_config.gyro_map);
 			}
 			break;
 		case INPUT_REDIRECTION_IP_MENU_TYPE:

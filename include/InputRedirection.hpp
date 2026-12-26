@@ -147,6 +147,8 @@ struct Config {
 	std::string mirror_ip;
 	// The first 3DS that connects while no slave is connected becomes the slave: mirror_ip is set to its address (and saved)
 	bool mirror_auto_ip = true;
+	// Audio output the slave's microphone is played on (see MicOutput.hpp). Empty: system default
+	std::string mic_output_device;
 	int mirror_interval_ms = DEFAULT_MIRROR_INTERVAL_MS;
 	float gyro_counts_per_dps = 14.375f; // 3DS raw gyro units per degree per second
 	float accel_counts_per_g = 512.0f;   // 3DS raw accelerometer units per g
