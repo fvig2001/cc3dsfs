@@ -470,7 +470,9 @@ private:
 	void input_redirection_mirror_interval_change(int direction);
 	void input_redirection_mouse_speed_change(int direction);
 	void input_redirection_mouse_right_click_change();
+	void input_redirection_serial_toggle(bool ir::Config::*setting);
 	void input_redirection_mic_device_change(int direction);
+	void input_redirection_mic_gain_change(int delta);
 	void input_redirection_axis_change(int step);
 	void input_redirection_ip_octet_change(int octet, int delta);
 	void input_redirection_apply(const ir::Config &config);

@@ -277,6 +277,10 @@ int save_config(const std::string &path, const Config &config) {
 	if(!file.good())
 		return 1;
 	file << "enabled=" << config.enabled << std::endl;
+	file << "serial_enabled=" << config.serial_enabled << std::endl;
+	file << "serial_port=" << config.serial_port << std::endl;
+	file << "serial_home=" << config.serial_home << std::endl;
+	file << "serial_ds_mode=" << config.serial_ds_mode << std::endl;
 	file << "ip=" << config.ip << std::endl;
 	file << "touch_enabled=" << config.touch_enabled << std::endl;
 	file << "invert_y=" << config.invert_y << std::endl;
@@ -297,6 +301,7 @@ int save_config(const std::string &path, const Config &config) {
 	file << "mirror_ip=" << config.mirror_ip << std::endl;
 	file << "mirror_auto_ip=" << config.mirror_auto_ip << std::endl;
 	file << "mic_output_device=" << config.mic_output_device << std::endl;
+	file << "mic_gain_db=" << config.mic_gain_db << std::endl;
 	file << "mirror_interval_ms=" << config.mirror_interval_ms << std::endl;
 	file << "motion_enabled=" << config.motion_enabled << std::endl;
 	file << "sdl_buttons=" << config.sdl_buttons << std::endl;
@@ -332,6 +337,10 @@ SettingResult apply_config_setting(Config &config, const std::string &key, const
 	};
 
 	if(key == "enabled") return set_bool(config.enabled);
+	if(key == "serial_enabled") return set_bool(config.serial_enabled);
+	if(key == "serial_home") return set_bool(config.serial_home);
+	if(key == "serial_ds_mode") return set_bool(config.serial_ds_mode);
+	if(key == "serial_port") { config.serial_port = value; return SettingResult::APPLIED; }
 	if(key == "ip") { config.ip = value; return SettingResult::APPLIED; }
 	if(key == "touch_enabled") return set_bool(config.touch_enabled);
 	if(key == "invert_y") return set_bool(config.invert_y);
@@ -351,6 +360,7 @@ SettingResult apply_config_setting(Config &config, const std::string &key, const
 	if(key == "send_rate_hz") return set_int(config.send_rate_hz, MIN_SEND_RATE_HZ, MAX_SEND_RATE_HZ);
 	if(key == "mirror_enabled") return SettingResult::APPLIED; // Old setting: it is the slave 3DS that decides now. Ignored.
 	if(key == "mirror_ip") { config.mirror_ip = value; return SettingResult::APPLIED; }
+	if(key == "mic_gain_db") return set_int(config.mic_gain_db, 0, 36);
 	if(key == "mic_output_device") { config.mic_output_device = value; return SettingResult::APPLIED; }
 	if(key == "mirror_auto_ip") return set_bool(config.mirror_auto_ip);
 	if(key == "mirror_interval_ms") return set_int(config.mirror_interval_ms, MIN_MIRROR_INTERVAL_MS, MAX_MIRROR_INTERVAL_MS);
@@ -526,6 +536,16 @@ uint32_t map_buttons(const RawState &raw, const Config &config) {
 		if(raw.active[entry.src])
 			hid_pad &= ~(1u << entry.bit);
 	return hid_pad;
+}
+
+uint16_t serial_mask_from_hid(uint32_t hid_pad) {
+	// Index = HID bit: A B Select Start Right Left Up Down R L X Y
+	static const uint16_t table[12] = {0x0010, 0x0040, 0x1000, 0x0400, 0x8000, 0x0002, 0x0001, 0x4000, 0x0200, 0x2000, 0x0008, 0x0020};
+	uint16_t mask = 0;
+	for(int i = 0; i < 12; i++)
+		if(!(hid_pad & (1u << i)))
+			mask |= table[i];
+	return mask;
 }
 
 uint32_t map_ir_buttons(const RawState &raw) {
@@ -844,8 +864,8 @@ std::string format_joycon_pair(const JoyconPair &pair) {
 
 bool is_profile_setting_allowed(const std::string &key) {
 	// The connection to the 3DS is not something that depends on the controller
-	return (key != "enabled") && (key != "ip") && (key != "send_rate_hz") && (key != "touch_enabled") &&
-		(key != "mirror_enabled") && (key != "mirror_ip") && (key != "mirror_auto_ip") && (key != "mirror_interval_ms") && (key != "mic_output_device");
+	return (key.rfind("serial_", 0) != 0) && (key != "enabled") && (key != "ip") && (key != "send_rate_hz") && (key != "touch_enabled") &&
+		(key != "mirror_enabled") && (key != "mirror_ip") && (key != "mirror_auto_ip") && (key != "mirror_interval_ms") && (key != "mic_output_device") && (key != "mic_gain_db");
 }
 
 static std::string trim_text(const std::string &text) {
@@ -1881,6 +1901,25 @@ int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const Mot
 	}
 	this->update_special_buttons(raw, cfg); // Also takes the right stick away from the 3DS while the mouse mode is on
 	encode_frame(out, raw, this->touch, this->ui_interface_bits, cfg);
+	if(this->serial) {
+		SerialState pad;
+		const bool up = this->serial->connected();
+		if(cfg.enabled && up) {
+			pad.mask = serial_mask_from_hid((uint32_t)out[0] | ((uint32_t)out[1] << 8));
+			if(cfg.serial_home && (out[16] & 1))
+				pad.mask |= SERIAL_HOME;
+			pad.x = (int8_t)std::lround(std::min(std::max(raw.lx, -1.0f), 1.0f) * 100.0f);
+			pad.y = (int8_t)std::lround(std::min(std::max(cfg.invert_y ? -raw.ly : raw.ly, -1.0f), 1.0f) * 100.0f);
+		}
+		this->serial->set_local(pad);
+		if(up) {
+			// Those go over the wire now: neutral in the network frame, so nothing is pressed twice
+			put_le32(out + 0, 0xFFF);
+			put_le32(out + 8, 0x7FF7FF);
+			if(cfg.serial_home)
+				out[16] &= (uint8_t)~1u;
+		}
+	}
 	memcpy(this->last_frame, out, FRAME_SIZE);
 	// Old Luma3DS builds only understand the 20 bytes frame, so the motion part is only added when there is motion
 	this->last_motion_valid = cfg.motion_enabled && encode_motion(out + FRAME_SIZE, motion, cfg);
@@ -1896,6 +1935,7 @@ void Manager::thread_main() {
 	UdpSender sender;
 	std::string opened_host;
 	bool was_sending = false;
+	bool serial_was_up = false;
 	int backoff_ms = RETRY_MIN_MS;
 	auto next_retry = std::chrono::steady_clock::now();
 	auto next_tick = std::chrono::steady_clock::now();
@@ -1923,7 +1963,14 @@ void Manager::thread_main() {
 		// dependency on how fast the window is being polled.
 		MotionSnapshot motion;
 		const bool motion_on = cfg.motion_enabled && (!this->motion_user_off.load()); // L3 held turns it off/on
-		if(poll_motion && cfg.enabled && (motion_on || cfg.sdl_buttons) && !cfg.ip.empty()) {
+		if(this->serial)
+			this->serial->configure(cfg.serial_enabled, cfg.serial_port, cfg.serial_ds_mode);
+		const bool serial_up = this->is_serial_connected();
+		if(serial_up != serial_was_up) {
+			this->notify(serial_up ? "Serial pad connected" : "Serial pad disconnected", serial_up ? 1 : 0);
+			serial_was_up = serial_up;
+		}
+		if(poll_motion && cfg.enabled && (motion_on || cfg.sdl_buttons) && (serial_up || !cfg.ip.empty())) {
 			// Only read the sensors that are sent: a sensor nobody uses is not worth the Bluetooth traffic
 			const int want_gyro = (motion_on && cfg.send_gyro) ? 1 : 0;
 			const int want_accel = (motion_on && cfg.send_accel) ? 1 : 0;

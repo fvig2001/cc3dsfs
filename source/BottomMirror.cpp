@@ -671,6 +671,12 @@ void BottomMirror::thread_main() {
 						if(is_slave) {
 							peer = from;
 							peer_flags = buffer[6];
+							if(peer_flags & BMP_REQ_SERIAL) {
+								uint8_t serial_state[BMP_SERIAL_STATE_SIZE] = {0};
+								bmp_write_common(serial_state, BMP_TYPE_SERIAL_STATE);
+								serial_state[8] = (this->manager->is_serial_connected() ? 1 : 0) | (cfg.serial_home ? 2 : 0);
+								sendto(sock, (const char*)serial_state, sizeof(serial_state), 0, (const sockaddr*)&from, sizeof(from));
+							}
 							const bool fast = (peer_flags & BMP_REQ_FAST) != 0;
 							this->jpeg_peer = (peer_flags & BMP_REQ_JPEG) != 0;
 							if(this->fast_peer.exchange(fast) != fast) {
@@ -689,6 +695,15 @@ void BottomMirror::thread_main() {
 						const float ry = (int16_t)bmp_get16(buffer + 12) / 32767.0f;
 						this->manager->set_remote_pad((buffer[8] & 1) != 0, (buffer[8] & 2) != 0, rx, ry);
 					}
+					else if((type == BMP_TYPE_SERIAL_PAD) && is_slave && (received == BMP_SERIAL_PAD_SIZE)) {
+						SerialState pad;
+						pad.mask = bmp_get16(buffer + 12);
+						pad.x = (int8_t)std::min(std::max((int)(int8_t)buffer[14], -100), 100);
+						pad.y = (int8_t)std::min(std::max((int)(int8_t)buffer[15], -100), 100);
+						if(!cfg.serial_home)
+							pad.mask &= (uint16_t)~SERIAL_HOME;
+						this->manager->set_remote_serial(pad, bmp_get32(buffer + 8));
+					}
 					else if((type == BMP_TYPE_MIC) && is_slave && this->mic_sink && (received >= BMP_MIC_HEADER_SIZE)) {
 						const uint32_t rate = bmp_get16(buffer + 12);
 						const int count = bmp_get16(buffer + 14);
@@ -696,12 +711,14 @@ void BottomMirror::thread_main() {
 							int16_t samples[BMP_MIC_MAX_SAMPLES];
 							for(int i = 0; i < count; i++)
 								samples[i] = (int16_t)bmp_get16(buffer + BMP_MIC_HEADER_SIZE + i * 2);
+							this->mic_gain.apply(samples, (size_t)count, rate, cfg.mic_gain_db);
 							this->mic_sink(cfg.mic_output_device, samples, (size_t)count, rate);
 						}
 					}
 					else if((type == BMP_TYPE_BYE) && is_slave && bmp_parse_bye(buffer, (size_t)received, &nonce)) {
 						// The slave is done: this program takes its inputs back at once
 						have_request = false;
+						this->manager->clear_remote_serial();
 					}
 					else if(((type == BMP_TYPE_NACK) || (type == BMP_TYPE_TOP_NACK)) && is_slave) {
 						buffer[5] = BMP_TYPE_NACK; // Same layout

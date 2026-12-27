@@ -26,6 +26,16 @@ static const InputRedirectionMenuOptionInfo ip_address_option = {
 .out_action = IR_MENU_IP_ADDRESS,
 .is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
 
+static const InputRedirectionMenuOptionInfo serial_home_option = {
+.base_name = "Disable Serial Home Button", .false_name = "Enable Serial Home Button", .is_selectable = true,
+.out_action = IR_MENU_SERIAL_HOME,
+.is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
+
+static const InputRedirectionMenuOptionInfo serial_ds_mode_option = {
+.base_name = "Disable Serial DS Mode", .false_name = "Enable Serial DS Mode", .is_selectable = true,
+.out_action = IR_MENU_SERIAL_DS_MODE,
+.is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
+
 // Speed of the virtual mouse cursor (widths of the bottom screen per second at full tilt of the right stick)
 static const InputRedirectionMenuOptionInfo mouse_speed_option = {
 .base_name = "Virtual Mouse Speed", .false_name = "", .is_selectable = true,
@@ -64,6 +74,11 @@ static const InputRedirectionMenuOptionInfo mic_device_option = {
 .out_action = IR_MENU_MIC_DEVICE_DEC,
 .is_inc = true, .dec_str = "<", .inc_str = ">", .inc_out_action = IR_MENU_MIC_DEVICE_INC};
 
+static const InputRedirectionMenuOptionInfo mic_gain_option = {
+.base_name = "Mic Gain (dB)", .false_name = "", .is_selectable = true,
+.out_action = IR_MENU_MIC_GAIN_DEC,
+.is_inc = true, .dec_str = "-", .inc_str = "+", .inc_out_action = IR_MENU_MIC_GAIN_INC};
+
 // Which controller axis (and direction) feeds each 3DS motion axis
 #define AXIS_OPTION(var, label, n) static const InputRedirectionMenuOptionInfo var = { \
 .base_name = label, .false_name = "", .is_selectable = true, \
@@ -79,12 +94,15 @@ AXIS_OPTION(axis_option_5, "Gyro Z (Yaw)", 5)
 static const InputRedirectionMenuOptionInfo* pollable_options[] = {
 &toggle_enabled_option,
 &ip_address_option,
+&serial_home_option,
+&serial_ds_mode_option,
 &mouse_speed_option,
 &mouse_right_click_option,
 &mirror_ip_option,
 &mirror_auto_ip_option,
 &mirror_interval_option,
 &mic_device_option,
+&mic_gain_option,
 &axis_option_0,
 &axis_option_1,
 &axis_option_2,
@@ -163,7 +181,7 @@ std::string InputRedirectionMenu::get_string_option(int index, int action) {
 	return pollable_options[this->options_indexes[index]]->base_name;
 }
 
-void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, const std::string &mirror_ip, bool mirror_auto_ip, int mirror_interval_ms, const std::string &mic_device, const ir::AxisMap &accel_map, const ir::AxisMap &gyro_map) {
+void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, const std::string &mirror_ip, bool mirror_auto_ip, int mirror_interval_ms, const std::string &mic_device, const ir::AxisMap &accel_map, const ir::AxisMap &gyro_map, bool serial_home, bool serial_ds_mode, int mic_gain_db) {
 	int num_pages = this->get_num_pages();
 	if(this->future_data.page >= num_pages)
 		this->future_data.page = num_pages - 1;
@@ -181,6 +199,12 @@ void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, i
 			case IR_MENU_IP_ADDRESS:
 				this->labels[index]->setText(this->setTextOptionString(real_index, ip.empty() ? "Not set" : ip));
 				break;
+			case IR_MENU_SERIAL_HOME:
+				this->labels[index]->setText(this->setTextOptionBool(real_index, serial_home));
+				break;
+			case IR_MENU_SERIAL_DS_MODE:
+				this->labels[index]->setText(this->setTextOptionBool(real_index, serial_ds_mode));
+				break;
 			case IR_MENU_MOUSE_SPEED_DEC:
 				this->labels[index]->setText(this->setTextOptionFloat(real_index, mouse_speed, 2));
 				break;
@@ -195,6 +219,9 @@ void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, i
 				break;
 			case IR_MENU_MIRROR_INTERVAL_DEC:
 				this->labels[index]->setText(this->setTextOptionInt(real_index, mirror_interval_ms));
+				break;
+			case IR_MENU_MIC_GAIN_DEC:
+				this->labels[index]->setText(this->setTextOptionInt(real_index, mic_gain_db));
 				break;
 			case IR_MENU_MIC_DEVICE_DEC: {
 				std::string shown = mic_device.empty() ? "System Default" : mic_device;

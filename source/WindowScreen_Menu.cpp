@@ -1286,6 +1286,22 @@ void WindowScreen::input_redirection_mouse_right_click_change() {
 	this->input_redirection_apply(config);
 }
 
+void WindowScreen::input_redirection_serial_toggle(bool ir::Config::*setting) {
+	if(this->shared_data->ir_manager == NULL)
+		return;
+	ir::Config config = this->shared_data->ir_manager->get_config();
+	config.*setting = !(config.*setting);
+	this->input_redirection_apply(config);
+}
+
+void WindowScreen::input_redirection_mic_gain_change(int delta) {
+	if(this->shared_data->ir_manager == NULL)
+		return;
+	ir::Config config = this->shared_data->ir_manager->get_config();
+	config.mic_gain_db = std::min(std::max(config.mic_gain_db + delta, 0), 36);
+	this->input_redirection_apply(config);
+}
+
 void WindowScreen::input_redirection_ip_octet_change(int octet, int delta) {
 	if(this->shared_data->ir_manager == NULL)
 		return;
@@ -2331,6 +2347,12 @@ void WindowScreen::poll(bool do_everything) {
 						this->setup_input_redirection_ip_menu();
 						done = true;
 						break;
+					case IR_MENU_SERIAL_HOME:
+						this->input_redirection_serial_toggle(&ir::Config::serial_home);
+						break;
+					case IR_MENU_SERIAL_DS_MODE:
+						this->input_redirection_serial_toggle(&ir::Config::serial_ds_mode);
+						break;
 					case IR_MENU_MIRROR_AUTO_IP:
 						this->input_redirection_mirror_auto_ip_change();
 						break;
@@ -2339,6 +2361,12 @@ void WindowScreen::poll(bool do_everything) {
 						break;
 					case IR_MENU_MIRROR_INTERVAL_INC:
 						this->input_redirection_mirror_interval_change(1);
+						break;
+					case IR_MENU_MIC_GAIN_DEC:
+						this->input_redirection_mic_gain_change(-2);
+						break;
+					case IR_MENU_MIC_GAIN_INC:
+						this->input_redirection_mic_gain_change(2);
 						break;
 					case IR_MENU_MIC_DEVICE_DEC:
 						this->input_redirection_mic_device_change(-1);
@@ -3213,7 +3241,7 @@ void WindowScreen::prepare_menu_draws(int view_size_x, int view_size_y) {
 		case INPUT_REDIRECTION_MENU_TYPE:
 			{
 				ir::Config ir_config = (this->shared_data->ir_manager != NULL) ? this->shared_data->ir_manager->get_config() : ir::Config();
-				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip, ir_config.virtual_mouse_speed, ir_config.virtual_mouse_right_click, ir_config.mirror_ip, ir_config.mirror_auto_ip, ir_config.mirror_interval_ms, ir_config.mic_output_device, ir_config.accel_map, ir_config.gyro_map);
+				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip, ir_config.virtual_mouse_speed, ir_config.virtual_mouse_right_click, ir_config.mirror_ip, ir_config.mirror_auto_ip, ir_config.mirror_interval_ms, ir_config.mic_output_device, ir_config.accel_map, ir_config.gyro_map, ir_config.serial_home, ir_config.serial_ds_mode, ir_config.mic_gain_db);
 			}
 			break;
 		case INPUT_REDIRECTION_IP_MENU_TYPE:

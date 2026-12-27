@@ -18,6 +18,7 @@
 //
 // Like InputRedirection.hpp, this file doesn't depend on SFML so its logic can be unit tested alone.
 
+#include "MicGain.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -133,6 +134,7 @@ private:
 
 	Manager *manager = nullptr;
 	MicSink mic_sink;
+	MicGain mic_gain;
 	std::thread worker;
 	std::atomic<bool> running{false};
 	std::atomic<bool> jpeg_peer{false}; // The receiver can decode JPEG pictures

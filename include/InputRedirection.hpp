@@ -95,8 +95,35 @@ struct AxisMap {
 bool parse_axis_map(const std::string &text, AxisMap &out);
 std::string format_axis_map(const AxisMap &map);
 
+// Controller state for the serial pad (an RP2040 posing as a Wii Classic Controller).
+struct SerialState {
+	uint16_t mask = 0;   // SERIAL_* bits, 1 = pressed
+	int8_t x = 0, y = 0; // Circle pad, -100..100, up is positive
+	bool operator==(const SerialState &o) const { return (mask == o.mask) && (x == o.x) && (y == o.y); }
+	bool operator!=(const SerialState &o) const { return !(*this == o); }
+};
+constexpr uint16_t SERIAL_HOME = 0x0800;
+// From the frame's active-low HID bits to the pad's mask
+uint16_t serial_mask_from_hid(uint32_t hid_pad);
+
+// Implemented in SerialPad.cpp (tests may use a fake). All methods are thread safe.
+class SerialSink {
+public:
+	virtual ~SerialSink() {}
+	virtual void configure(bool enabled, const std::string &port, bool ds_mode) = 0;
+	virtual bool connected() const = 0; // The pad answers, and its controller board is polling it
+	virtual void set_local(const SerialState &state) = 0;
+	// From a remote client. seq drops late and duplicated datagrams.
+	virtual void set_remote(const SerialState &state, uint32_t seq) = 0;
+	virtual void clear_remote() = 0;
+};
+
 struct Config {
 	bool enabled = false;
+	bool serial_enabled = true;
+	std::string serial_port;     // Empty: find a Pico automatically
+	bool serial_home = false;    // Off: Home is not wired on the controller board, so it stays on the network
+	bool serial_ds_mode = false; // The pad turns the circle pad into the D-pad
 	std::string ip;
 	bool touch_enabled = true;
 	// Settings carried over from the source project
@@ -149,6 +176,7 @@ struct Config {
 	bool mirror_auto_ip = true;
 	// Audio output the slave's microphone is played on (see MicOutput.hpp). Empty: system default
 	std::string mic_output_device;
+	int mic_gain_db = 0;  // Boost for the client's microphone, limited so it can't clip
 	int mirror_interval_ms = DEFAULT_MIRROR_INTERVAL_MS;
 	float gyro_counts_per_dps = 14.375f; // 3DS raw gyro units per degree per second
 	float accel_counts_per_g = 512.0f;   // 3DS raw accelerometer units per g
@@ -385,6 +413,11 @@ public:
 	// Where the motion samples come from. Called from the sender thread, so the backend can keep thread-bound state.
 	// Set before start(). close_fn is called from the same thread when the sender stops.
 	void set_motion_source(std::function<MotionSnapshot()> poll_fn, std::function<void()> close_fn, std::function<void(bool, bool)> configure_fn = nullptr);
+	// Takes ownership. Set before start().
+	void set_serial_sink(SerialSink *sink) { this->serial.reset(sink); }
+	bool is_serial_connected() const { return this->serial && this->serial->connected(); }
+	void set_remote_serial(const SerialState &state, uint32_t seq) { if(this->serial) this->serial->set_remote(state, seq); }
+	void clear_remote_serial() { if(this->serial) this->serial->clear_remote(); }
 	// Replaces the virtual mouse implementation (tests). Takes ownership. Set before start().
 	void set_mouse_backend(MouseBackend *backend);
 	bool is_mouse_mode_active() const { return this->mouse_mode_flag.load(); }
@@ -449,6 +482,7 @@ private:
 	std::mutex save_mtx; // Keeps two saves from writing the file at the same time
 	std::string autosave_path;
 	std::condition_variable cv;
+	std::unique_ptr<SerialSink> serial;
 	std::thread worker;
 	bool running = false;
 	Config config;
