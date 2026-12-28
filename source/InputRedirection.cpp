@@ -281,6 +281,8 @@ int save_config(const std::string &path, const Config &config) {
 	file << "serial_port=" << config.serial_port << std::endl;
 	file << "serial_home=" << config.serial_home << std::endl;
 	file << "serial_ds_mode=" << config.serial_ds_mode << std::endl;
+	file << "serial_ds_dpad=" << config.serial_ds_dpad << std::endl;
+	file << "whoosh_path=" << config.whoosh_path << std::endl;
 	file << "ip=" << config.ip << std::endl;
 	file << "touch_enabled=" << config.touch_enabled << std::endl;
 	file << "invert_y=" << config.invert_y << std::endl;
@@ -340,6 +342,8 @@ SettingResult apply_config_setting(Config &config, const std::string &key, const
 	if(key == "serial_enabled") return set_bool(config.serial_enabled);
 	if(key == "serial_home") return set_bool(config.serial_home);
 	if(key == "serial_ds_mode") return set_bool(config.serial_ds_mode);
+	if(key == "serial_ds_dpad") return set_bool(config.serial_ds_dpad);
+	if(key == "whoosh_path") { config.whoosh_path = value; return SettingResult::APPLIED; }
 	if(key == "serial_port") { config.serial_port = value; return SettingResult::APPLIED; }
 	if(key == "ip") { config.ip = value; return SettingResult::APPLIED; }
 	if(key == "touch_enabled") return set_bool(config.touch_enabled);
@@ -865,7 +869,7 @@ std::string format_joycon_pair(const JoyconPair &pair) {
 bool is_profile_setting_allowed(const std::string &key) {
 	// The connection to the 3DS is not something that depends on the controller
 	return (key.rfind("serial_", 0) != 0) && (key != "enabled") && (key != "ip") && (key != "send_rate_hz") && (key != "touch_enabled") &&
-		(key != "mirror_enabled") && (key != "mirror_ip") && (key != "mirror_auto_ip") && (key != "mirror_interval_ms") && (key != "mic_output_device") && (key != "mic_gain_db");
+		(key != "mirror_enabled") && (key != "mirror_ip") && (key != "mirror_auto_ip") && (key != "mirror_interval_ms") && (key != "mic_output_device") && (key != "mic_gain_db") && (key != "whoosh_path");
 }
 
 static std::string trim_text(const std::string &text) {
@@ -1338,6 +1342,27 @@ bool Manager::consume_notification(std::string &text, int &kind) {
 	kind = this->notifications.front().kind;
 	this->notifications.erase(this->notifications.begin());
 	return true;
+}
+
+void Manager::set_remote_serial(const SerialState &state, uint32_t seq, uint8_t extra, int8_t ry) {
+	if(this->serial)
+		this->serial->set_remote(state, seq);
+	{
+		std::lock_guard<std::mutex> lock(this->mtx);
+		this->pad_remote_mask = state.mask;
+		this->pad_remote_extra = extra;
+		this->pad_remote_ry = ry;
+		this->pad_remote_time = std::chrono::steady_clock::now();
+		this->input_dirty = true;
+	}
+	this->cv.notify_all();
+}
+
+void Manager::clear_remote_serial() {
+	if(this->serial)
+		this->serial->clear_remote();
+	std::lock_guard<std::mutex> lock(this->mtx);
+	this->pad_remote_time = std::chrono::steady_clock::time_point();
 }
 
 // Caller holds mouse_mtx
@@ -1901,6 +1926,36 @@ int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const Mot
 	}
 	this->update_special_buttons(raw, cfg); // Also takes the right stick away from the 3DS while the mouse mode is on
 	encode_frame(out, raw, this->touch, this->ui_interface_bits, cfg);
+	{
+		const auto now = std::chrono::steady_clock::now();
+		const bool fresh = now - this->pad_remote_time < std::chrono::milliseconds(500);
+		uint16_t mask = fresh ? this->pad_remote_mask : 0;
+		bool zl = fresh && (this->pad_remote_extra & 1), zr = fresh && (this->pad_remote_extra & 2);
+		float ry = fresh ? this->pad_remote_ry / 100.0f : 0.0f;
+		if(cfg.enabled) {
+			mask |= serial_mask_from_hid((uint32_t)out[0] | ((uint32_t)out[1] << 8));
+			zl = zl || raw.active[SLOT_ZL];
+			zr = zr || raw.active[SLOT_ZR];
+			if(std::fabs(raw.ry) > std::fabs(ry))
+				ry = raw.ry;
+		}
+		const uint16_t combo = 0x1000 | 0x2000 | 0x0200; // Select, L, R
+		const DsControls::Result r = this->ds_controls.update((mask & combo) == combo, zl, zr, ry, this->config.serial_ds_mode,
+			std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+		if(r.toggle) {
+			this->config.serial_ds_mode = !this->config.serial_ds_mode;
+			this->config_revision++;
+		}
+		if(r.gain_step != 0) {
+			this->config.mic_gain_db = std::min(std::max(this->config.mic_gain_db + r.gain_step, 0), 36);
+			this->config_revision++;
+		}
+		this->ds_pending.toggle |= r.toggle;
+		this->ds_pending.whoosh |= r.whoosh;
+		this->ds_pending.gain_step += r.gain_step;
+		if(this->config.serial_ds_mode) // ZL, ZR and the right stick are controls of this program now
+			put_le32(out + 12, 0x80800081);
+	}
 	if(this->serial) {
 		SerialState pad;
 		const bool up = this->serial->connected();
@@ -1964,13 +2019,14 @@ void Manager::thread_main() {
 		MotionSnapshot motion;
 		const bool motion_on = cfg.motion_enabled && (!this->motion_user_off.load()); // L3 held turns it off/on
 		if(this->serial)
-			this->serial->configure(cfg.serial_enabled, cfg.serial_port, cfg.serial_ds_mode);
+			this->serial->configure(cfg.serial_enabled, cfg.serial_port, cfg.serial_ds_mode && cfg.serial_ds_dpad);
 		const bool serial_up = this->is_serial_connected();
 		if(serial_up != serial_was_up) {
+			std::lock_guard<std::mutex> mouse_lock(this->mouse_mtx);
 			this->notify(serial_up ? "Serial pad connected" : "Serial pad disconnected", serial_up ? 1 : 0);
 			serial_was_up = serial_up;
 		}
-		if(poll_motion && cfg.enabled && (motion_on || cfg.sdl_buttons) && (serial_up || !cfg.ip.empty())) {
+		if(poll_motion && cfg.enabled && (motion_on || cfg.sdl_buttons) && (serial_up || cfg.serial_ds_mode || !cfg.ip.empty())) {
 			// Only read the sensors that are sent: a sensor nobody uses is not worth the Bluetooth traffic
 			const int want_gyro = (motion_on && cfg.send_gyro) ? 1 : 0;
 			const int want_accel = (motion_on && cfg.send_accel) ? 1 : 0;
@@ -2046,7 +2102,35 @@ void Manager::thread_main() {
 		const int frame_size = this->build_frame(frame, false, motion, effective);
 		this->build_frame(neutral_frame, true, MotionSnapshot(), effective);
 		this->input_dirty = false;
+		const DsControls::Result ds = this->ds_pending;
+		this->ds_pending = DsControls::Result();
+		const Config latest = this->config;
+		const std::string settings_path = this->autosave_path;
 		lock.unlock();
+
+		if(ds.toggle || (ds.gain_step != 0)) {
+			const std::string text = ds.toggle ? std::string(latest.serial_ds_mode ? "DS mode on" : "DS mode off")
+				: ("Mic gain: " + std::to_string(latest.mic_gain_db) + " dB");
+			printf("%s\n", text.c_str());
+			fflush(stdout);
+			{
+				std::lock_guard<std::mutex> mouse_lock(this->mouse_mtx);
+				this->notify(text, 1);
+			}
+			if(!settings_path.empty()) {
+				std::lock_guard<std::mutex> save_lock(this->save_mtx);
+				this->save(settings_path);
+			}
+		}
+		if(ds.whoosh && this->whoosh_player) {
+			std::string path = latest.whoosh_path;
+			if(path.empty())
+				path = settings_path.substr(0, settings_path.find_last_of("/\\") + 1) + "whoosh.wav";
+			if(!this->whoosh_player(latest.mic_output_device, path)) {
+				std::lock_guard<std::mutex> mouse_lock(this->mouse_mtx);
+				this->notify("whoosh.wav not found or not 16 bit PCM", 2);
+			}
+		}
 
 		last_loop = std::chrono::steady_clock::now();
 

@@ -7,6 +7,7 @@
 // so the logic can be unit tested on its own. The SFML glue lives in
 // InputRedirectionSFML.cpp.
 
+#include "DsControls.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -123,7 +124,9 @@ struct Config {
 	bool serial_enabled = true;
 	std::string serial_port;     // Empty: find a Pico automatically
 	bool serial_home = false;    // Off: Home is not wired on the controller board, so it stays on the network
-	bool serial_ds_mode = false; // The pad turns the circle pad into the D-pad
+	bool serial_ds_mode = false; // Toggled by holding Select+L+R, see DsControls.hpp
+	bool serial_ds_dpad = false; // Old DS mode behaviour too: the pad turns the circle pad into the D-pad
+	std::string whoosh_path;     // Empty: whoosh.wav next to the settings file, then in the working directory
 	std::string ip;
 	bool touch_enabled = true;
 	// Settings carried over from the source project
@@ -416,8 +419,11 @@ public:
 	// Takes ownership. Set before start().
 	void set_serial_sink(SerialSink *sink) { this->serial.reset(sink); }
 	bool is_serial_connected() const { return this->serial && this->serial->connected(); }
-	void set_remote_serial(const SerialState &state, uint32_t seq) { if(this->serial) this->serial->set_remote(state, seq); }
-	void clear_remote_serial() { if(this->serial) this->serial->clear_remote(); }
+	// extra: bit 0 ZL, bit 1 ZR. ry: right stick, -100..100, up positive
+	void set_remote_serial(const SerialState &state, uint32_t seq, uint8_t extra = 0, int8_t ry = 0);
+	void clear_remote_serial();
+	// Plays the DS mode blowing sound on the mic output; false if the file can't be read. Set before start().
+	void set_whoosh_player(std::function<bool(const std::string &device, const std::string &path)> player) { this->whoosh_player = player; }
 	// Replaces the virtual mouse implementation (tests). Takes ownership. Set before start().
 	void set_mouse_backend(MouseBackend *backend);
 	bool is_mouse_mode_active() const { return this->mouse_mode_flag.load(); }
@@ -483,6 +489,14 @@ private:
 	std::string autosave_path;
 	std::condition_variable cv;
 	std::unique_ptr<SerialSink> serial;
+	std::function<bool(const std::string &, const std::string &)> whoosh_player;
+	// Guarded by mtx
+	DsControls ds_controls;
+	DsControls::Result ds_pending;
+	uint16_t pad_remote_mask = 0;
+	uint8_t pad_remote_extra = 0;
+	int8_t pad_remote_ry = 0;
+	std::chrono::steady_clock::time_point pad_remote_time{};
 	std::thread worker;
 	bool running = false;
 	Config config;

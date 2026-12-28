@@ -1,4 +1,5 @@
 #include "SerialPad.hpp"
+#include "WavClip.hpp"
 #include "InputRedirection.hpp"
 #include "MicOutput.hpp"
 #include "BottomMirror.hpp"
@@ -1014,6 +1015,13 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 	if(ir::motion_backend_available())
 		ir_manager.set_motion_source(ir::poll_motion_sdl, ir::close_motion_sdl, ir::configure_motion_sdl);
 	ir_manager.set_serial_sink(ir::create_serial_pad());
+	ir_manager.set_whoosh_player([&mic_output](const std::string &device, const std::string &path) {
+		ir::WavClip clip;
+		if(!ir::load_wav(path, clip) && !ir::load_wav("whoosh.wav", clip))
+			return false;
+		mic_output.play(device, clip.samples, clip.rate);
+		return true;
+	});
 	ir_manager.start();
 	// Sends the screens (and audio) to a second 3DS or an Android device if the settings say so (settings are in input_redirection.cfg)
 	bottom_mirror.set_mic_sink([&mic_output](const std::string &device, const int16_t *samples, size_t count, uint32_t rate) {

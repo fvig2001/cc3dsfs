@@ -107,10 +107,11 @@ extern "C" {
 #define BMP_TYPE_TOP_NACK         10
 #define BMP_TYPE_AUDIO            11
 /* Serial pad relay. SERIAL_PAD client -> PC, 16 bytes: +8 u32 seq, +12 u16 mask, +14 s8 x, +15 s8 y.
- * SERIAL_STATE PC -> client, 12 bytes: +8 u8 bit0 pad connected, bit1 Home goes over serial. */
+ * SERIAL_STATE PC -> client, 12 bytes: +8 u8 bit0 pad connected, bit1 Home goes over serial, bit2 DS mode. */
 #define BMP_TYPE_SERIAL_PAD       12
 #define BMP_TYPE_SERIAL_STATE     13
 #define BMP_SERIAL_PAD_SIZE       16
+#define BMP_SERIAL_PAD_EXTRA_SIZE 18  /* +16 u8 bit0 ZL, bit1 ZR; +17 s8 right stick y */
 #define BMP_SERIAL_STATE_SIZE     12
 #define BMP_REQ_SERIAL            32  /* request flag: send me SERIAL_STATE */
 #define BMP_REQ_FAST              1

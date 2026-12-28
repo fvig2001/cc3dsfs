@@ -28,6 +28,10 @@ struct MicOutput::Impl {
 	std::chrono::steady_clock::time_point next_try{};
 
 	std::mutex mtx;
+	std::mutex dev_mtx; // push() and play() come from different threads
+	std::vector<int16_t> clip;
+	uint32_t clip_rate = 0;
+	double clip_pos = 0.0;
 	std::deque<int16_t> queue;
 	bool playing = false; // false while (re)filling the jitter buffer
 
@@ -45,14 +49,19 @@ struct MicOutput::Impl {
 		int16_t *out = (int16_t*)output; // Already zeroed by miniaudio
 		std::lock_guard<std::mutex> lock(self->mtx);
 		// Start once 60 ms are waiting, to absorb Wi-Fi jitter
-		if(!self->playing && (self->queue.size() < (self->rate * 60) / 1000))
-			return;
-		self->playing = true;
-		const size_t n = std::min<size_t>(frames, self->queue.size());
-		std::copy(self->queue.begin(), self->queue.begin() + n, out);
-		self->queue.erase(self->queue.begin(), self->queue.begin() + n);
-		if(n < frames)
-			self->playing = false;
+		if(self->playing || (self->queue.size() >= (self->rate * 60) / 1000)) {
+			self->playing = true;
+			const size_t n = std::min<size_t>(frames, self->queue.size());
+			std::copy(self->queue.begin(), self->queue.begin() + n, out);
+			self->queue.erase(self->queue.begin(), self->queue.begin() + n);
+			if(n < frames)
+				self->playing = false;
+		}
+		for(ma_uint32 i = 0; (i < frames) && (self->clip_pos < (double)self->clip.size()); i++) {
+			const int v = out[i] + self->clip[(size_t)self->clip_pos];
+			out[i] = (int16_t)std::min(std::max(v, -32768), 32767);
+			self->clip_pos += (double)self->clip_rate / dev->sampleRate;
+		}
 	}
 
 	bool open() {
@@ -98,7 +107,27 @@ MicOutput::~MicOutput() {
 	delete impl;
 }
 
+void MicOutput::play(const std::string &device, const std::vector<int16_t> &samples, uint32_t rate) {
+	std::lock_guard<std::mutex> dev_lock(impl->dev_mtx);
+	if(!impl->context_ok || (rate == 0))
+		return;
+	const bool running = impl->device_ok && (ma_device_get_state(&impl->device) == ma_device_state_started);
+	if(!running || (device != impl->name)) {
+		impl->close();
+		impl->name = device;
+		impl->rate = rate;
+		impl->device_ok = impl->open();
+		if(!impl->device_ok)
+			return;
+	}
+	std::lock_guard<std::mutex> lock(impl->mtx);
+	impl->clip = samples;
+	impl->clip_rate = rate;
+	impl->clip_pos = 0.0;
+}
+
 void MicOutput::push(const std::string &device, const int16_t *samples, size_t count, uint32_t rate) {
+	std::lock_guard<std::mutex> dev_lock(impl->dev_mtx);
 	if(!impl->context_ok)
 		return;
 	const bool changed = (device != impl->name) || (rate != impl->rate);
