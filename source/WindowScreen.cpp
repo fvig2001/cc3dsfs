@@ -1831,6 +1831,12 @@ int* WindowScreen::get_crop_index_ptr(ScreenInfo* info) {
 	return crop_ptr;
 }
 
+const CropData* WindowScreen::current_crop() {
+	std::vector<const CropData*> *crops = this->get_crop_data_vector(&this->m_info);
+	const int index = *this->get_crop_index_ptr(&this->m_info);
+	return (*crops)[((index >= 0) && (index < (int)crops->size())) ? index : 0];
+}
+
 sf::Vector2f WindowScreen::getShownScreenSize(bool is_top, ScreenInfo* info) {
 	std::vector<const CropData*> *crops = this->get_crop_data_vector(info);
 	int *crop_kind = this->get_crop_index_ptr(info);
@@ -1992,7 +1998,7 @@ bool WindowScreen::ir_map_to_touch(sf::Vector2i window_pos, int &x, int &y) {
 		crop_index = 0;
 	const CropData *crop = (*crops)[crop_index];
 	x = crop->bot_x + (int)((local.x / size.x) * crop->bot_width);
-	y = crop->bot_y + (int)((local.y / size.y) * crop->bot_height);
+	y = (HEIGHT_3DS - crop->bot_y - crop->bot_height) + (int)((local.y / size.y) * crop->bot_height);
 	x = std::min(std::max(x, 0), ir::TOUCH_SCREEN_WIDTH - 1);
 	y = std::min(std::max(y, 0), ir::TOUCH_SCREEN_HEIGHT - 1);
 	return true;

@@ -140,6 +140,7 @@ extern "C" {
 #define BMP_FRAGMENT_PAYLOAD      1200
 #define BMP_MAX_PACKET_SIZE       (BMP_FRAGMENT_HEADER_SIZE + BMP_FRAGMENT_PAYLOAD)
 
+#define BMP_REQ_CROP              64   /* client takes cropped pictures; header +6/+7 = origin */
 #define BMP_WIDTH                 320
 #define BMP_HEIGHT                240
 #define BMP_FORMAT_RGB565         0

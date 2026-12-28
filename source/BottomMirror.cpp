@@ -224,7 +224,7 @@ static bool send_datagram(mirror_socket_t sock, const sockaddr_in &peer, const u
 
 // Sends the fragments of a picture. all = every fragment, otherwise only the ones set in missing[16]. Returns false if
 // the 3DS can't be reached (the rest is dropped).
-static bool send_fragments(mirror_socket_t sock, const sockaddr_in &peer, uint32_t frame_id, const uint8_t *bytes, bool all, const uint8_t missing[16], std::chrono::microseconds burst_period, int per_burst, size_t total, uint8_t format, uint8_t type, int width, int height) {
+static bool send_fragments(mirror_socket_t sock, const sockaddr_in &peer, uint32_t frame_id, const uint8_t *bytes, bool all, const uint8_t missing[16], std::chrono::microseconds burst_period, int per_burst, size_t total, uint8_t format, uint8_t type, int width, int height, int origin_x, int origin_y) {
 	const int count = (int)((total + BMP_FRAGMENT_PAYLOAD - 1) / BMP_FRAGMENT_PAYLOAD);
 	uint8_t packet[BMP_MAX_PACKET_SIZE];
 	mirror_clock::time_point next_burst = mirror_clock::now() + burst_period;
@@ -244,6 +244,8 @@ static bool send_fragments(mirror_socket_t sock, const sockaddr_in &peer, uint32
 		fragment.payload_len = (uint16_t)length;
 		bmp_write_fragment_header(packet, &fragment);
 		packet[5] = type;
+		packet[6] = (uint8_t)origin_x; // Where a cropped picture sits on the screen, for touch
+		packet[7] = (uint8_t)origin_y;
 		memcpy(packet + BMP_FRAGMENT_HEADER_SIZE, bytes + offset, length);
 		if(!send_datagram(sock, peer, packet, (int)(BMP_FRAGMENT_HEADER_SIZE + length)))
 			return false;
@@ -314,10 +316,20 @@ void BottomMirror::stop() {
 void BottomMirror::submit(ScreenStream &stream, const uint16_t *pixels) {
 	std::lock_guard<std::mutex> lock(this->mtx);
 	// Always little endian on the wire, whatever this machine is
-	for(int i = 0; i < stream.width * stream.height; i++) {
-		stream.frame_bytes[i * 2] = (uint8_t)(pixels[i] & 0xFF);
-		stream.frame_bytes[i * 2 + 1] = (uint8_t)(pixels[i] >> 8);
-	}
+	ScreenStream::Rect r{stream.crop_x, stream.crop_y, stream.crop_w, stream.crop_h};
+	if((!this->crop_peer.load()) || (r.x < 0) || (r.y < 0) || (r.w <= 0) || (r.h <= 0) || (r.x + r.w > stream.width) || (r.y + r.h > stream.height))
+		r = {0, 0, stream.width, stream.height};
+	// Crop y values count from the other edge than the rows of this upright picture (Native DS: y=0 is at the
+	// bottom of the top screen).
+	const int top_row = stream.height - r.y - r.h;
+	stream.frame_rect = {r.x, top_row, r.w, r.h}; // Its y is also the touch offset the client gets
+	for(int y = 0; y < r.h; y++)
+		for(int x = 0; x < r.w; x++) {
+			const uint16_t pixel = pixels[(top_row + y) * stream.width + r.x + x];
+			const size_t i = (size_t)(y * r.w + x) * 2;
+			stream.frame_bytes[i] = (uint8_t)(pixel & 0xFF);
+			stream.frame_bytes[i + 1] = (uint8_t)(pixel >> 8);
+		}
 	stream.frame_ready = true;
 	stream.wanted = false;
 }
@@ -410,6 +422,7 @@ static bool encode_jpeg(const uint8_t *src, int width, int height, std::vector<u
 }
 
 void BottomMirror::sender_main(ScreenStream &stream) {
+	BottomMirror::ScreenStream::Rect rect{0, 0, 0, 0};
 	std::vector<uint8_t> wire, previous; // What goes out, and the pixels it was made from
 	uint8_t format = BMP_FORMAT_RGB565;
 	mirror_clock::time_point last_full{};
@@ -457,10 +470,11 @@ void BottomMirror::sender_main(ScreenStream &stream) {
 			else {
 				if(all) {
 					previous = stream.picture_bytes;
-					format = (jpeg && encode_jpeg(previous.data(), stream.width, stream.height, wire)) ? 1 : BMP_FORMAT_RGB565;
+					rect = stream.picture_rect;
+					format = (jpeg && encode_jpeg(previous.data(), rect.w, rect.h, wire)) ? 1 : BMP_FORMAT_RGB565;
 					if(format == BMP_FORMAT_RGB565) {
 						// Only the bottom screen fits the raw format
-						if(stream.fragment_type == BMP_TYPE_FRAGMENT)
+						if((stream.fragment_type == BMP_TYPE_FRAGMENT) && (rect.w == stream.width) && (rect.h == stream.height))
 							wire = previous;
 						else
 							wire.clear();
@@ -468,7 +482,7 @@ void BottomMirror::sender_main(ScreenStream &stream) {
 					last_full = mirror_clock::now();
 				}
 				if(!wire.empty())
-					send_fragments(sock, peer, frame_id, wire.data(), all, missing, burst_period, fast ? FAST_FRAGMENTS_PER_BURST : FRAGMENTS_PER_BURST, wire.size(), format, stream.fragment_type, stream.width, stream.height);
+					send_fragments(sock, peer, frame_id, wire.data(), all, missing, burst_period, fast ? FAST_FRAGMENTS_PER_BURST : FRAGMENTS_PER_BURST, wire.size(), format, stream.fragment_type, rect.w, rect.h, rect.x, rect.y);
 			}
 		}
 		lock.lock();
@@ -494,6 +508,7 @@ void BottomMirror::schedule(ScreenStream &stream, bool enabled, std::chrono::ste
 	if(stream.frame_ready && !busy && (now >= stream.hold_until)) {
 		// The sending thread has its own copy, so the next one can be prepared meanwhile
 		stream.picture_bytes = stream.frame_bytes;
+		stream.picture_rect = stream.frame_rect;
 		stream.frame_ready = false;
 		stream.picture_id++;
 		stream.have_picture = true;
@@ -671,6 +686,7 @@ void BottomMirror::thread_main() {
 						if(is_slave) {
 							peer = from;
 							peer_flags = buffer[6];
+							this->crop_peer = (peer_flags & BMP_REQ_CROP) != 0;
 							if(peer_flags & BMP_REQ_SERIAL) {
 								uint8_t serial_state[BMP_SERIAL_STATE_SIZE] = {0};
 								bmp_write_common(serial_state, BMP_TYPE_SERIAL_STATE);

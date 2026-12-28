@@ -1144,6 +1144,14 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 						if(!conversion_success)
 							UpdateOutText(out_text_data, "", "Video conversion failed...", TEXT_KIND_NORMAL);
 						else if(bottom_mirror.wants_frame() || bottom_mirror.wants_top_frame())
+							{
+								// The joint window decides the crop when it is open, else each screen's own window setting
+								const bool joint = frontend_data.joint_screen->m_info.window_enabled;
+								const CropData *top = (joint ? frontend_data.joint_screen : frontend_data.top_screen)->current_crop();
+								const CropData *bot = (joint ? frontend_data.joint_screen : frontend_data.bot_screen)->current_crop();
+								bottom_mirror.set_crop(true, top->top_x, top->top_y, top->top_width, top->top_height);
+								bottom_mirror.set_crop(false, bot->bot_x, bot->bot_y, bot->bot_width, bot->bot_height);
+							}
 							submit_mirror_frames(bottom_mirror, &capture_data->status, out_buf, video_data_type, frontend_data.display_data.interleaved_3d);
 					}
 					last_valid_frame_time = std::chrono::high_resolution_clock::now();

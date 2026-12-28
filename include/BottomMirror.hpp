@@ -86,6 +86,12 @@ public:
 	// Same for the top screen (400x240), only asked for by clients which request it
 	bool wants_top_frame() const { return this->top.wanted.load(); }
 	void submit_top_frame(const uint16_t *pixels) { this->submit(this->top, pixels); }
+	// The part of the screen to send, as the windows crop it. Only used for clients that ask for cropped pictures
+	void set_crop(bool is_top, int x, int y, int width, int height) {
+		std::lock_guard<std::mutex> lock(this->mtx);
+		ScreenStream &s = is_top ? this->top : this->bottom;
+		s.crop_x = x; s.crop_y = y; s.crop_w = width; s.crop_h = height;
+	}
 	// Captured audio: interleaved stereo, count is the number of int16 values. Called by the audio thread.
 	bool wants_audio() const { return this->audio_wanted.load(); }
 	void submit_audio(const int16_t *samples, size_t count, uint32_t sample_rate);
@@ -107,6 +113,9 @@ private:
 		const int width, height;
 		const uint8_t fragment_type;
 		std::atomic<bool> wanted{false};
+		int crop_x = 0, crop_y = 0, crop_w = 0, crop_h = 0; // Asked for
+		struct Rect { int x, y, w, h; };
+		Rect frame_rect{0, 0, 0, 0}, picture_rect{0, 0, 0, 0}; // What the two buffers hold
 		std::atomic<int> burst_period_us{3000};
 		// Everything below is guarded by mtx
 		std::vector<uint8_t> frame_bytes;   // Written by submit(), little endian
@@ -126,6 +135,7 @@ private:
 		int missing_in_picture = 0;         // Fragments asked for again since the last picture was handed over
 	};
 
+	std::atomic<bool> crop_peer{false};
 	void thread_main();   // Listens: requests, inputs of the 3DS, repair requests; decides when a picture is due
 	void sender_main(ScreenStream &stream); // Sends pictures and repairs
 	void submit(ScreenStream &stream, const uint16_t *pixels);
