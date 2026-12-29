@@ -1133,6 +1133,7 @@ void WindowScreen::display_data_to_window(bool actually_draw, bool is_debug) {
 			this->draw_rect_to_window(out_rect_bot, false);
 		}
 	}
+	this->draw_touch_keys();
 	this->execute_menu_draws();
 	this->notification->draw(this->m_win);
 	this->m_win.display();
@@ -1829,6 +1830,33 @@ int* WindowScreen::get_crop_index_ptr(ScreenInfo* info) {
 	if(this->display_data->last_connected_ds)
 		crop_ptr = &info->crop_kind_ds;
 	return crop_ptr;
+}
+
+void WindowScreen::draw_touch_keys() {
+	const sf::RectangleShape &rect = this->m_out_rect_bot.out_rect;
+	const sf::Vector2f size = rect.getSize();
+	if((this->m_stype == ScreenType::TOP) || (!is_size_valid(size)) || (!this->shared_data) || (!this->shared_data->ir_manager))
+		return;
+	const CropData *crop = this->current_crop();
+	if((crop->bot_width <= 0) || (crop->bot_height <= 0))
+		return;
+	const int top = HEIGHT_3DS - crop->bot_y - crop->bot_height;
+	auto keys = this->shared_data->ir_manager->get_touch_keys();
+	sf::RenderStates states;
+	states.transform = rect.getTransform();
+	states.transform.scale({size.x / crop->bot_width, size.y / crop->bot_height});
+	if(!keys.mode) // The virtual mouse already has the system pointer on this window
+		return;
+	keys.paint([&](int x, int y, uint16_t color) {
+		x -= crop->bot_x;
+		y -= top;
+		if((x < 0) || (y < 0) || (x >= crop->bot_width) || (y >= crop->bot_height))
+			return;
+		sf::RectangleShape pixel({1.0f, 1.0f});
+		pixel.setPosition({(float)x, (float)y});
+		pixel.setFillColor(sf::Color((uint8_t)((color >> 11) * 255 / 31), (uint8_t)(((color >> 5) & 63) * 255 / 63), (uint8_t)((color & 31) * 255 / 31)));
+		this->m_win.draw(pixel, states);
+	});
 }
 
 const CropData* WindowScreen::current_crop() {

@@ -330,6 +330,17 @@ void BottomMirror::submit(ScreenStream &stream, const uint16_t *pixels) {
 			stream.frame_bytes[i] = (uint8_t)(pixel & 0xFF);
 			stream.frame_bytes[i + 1] = (uint8_t)(pixel >> 8);
 		}
+	// Touch key mode marks, so that a client shows them too
+	if((&stream == &this->bottom) && this->manager) {
+		const auto keys = this->manager->get_touch_keys();
+		keys.paint([&](int sx, int sy, uint16_t color) {
+			const int x = sx - r.x, y = sy - top_row;
+			if((x < 0) || (y < 0) || (x >= r.w) || (y >= r.h))
+				return;
+			stream.frame_bytes[(y * r.w + x) * 2] = (uint8_t)(color & 0xFF);
+			stream.frame_bytes[(y * r.w + x) * 2 + 1] = (uint8_t)(color >> 8);
+		});
+	}
 	stream.frame_ready = true;
 	stream.wanted = false;
 }

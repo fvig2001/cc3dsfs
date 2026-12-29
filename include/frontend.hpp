@@ -80,6 +80,7 @@ class WindowScreen {
 public:
 	ScreenInfo m_info;
 	const CropData* current_crop();
+	void draw_touch_keys();
 
 	WindowScreen(ScreenType stype, CaptureStatus* capture_status, DisplayData* display_data, SharedData* shared_data, AudioData* audio_data, ConsumerMutex *draw_lock, bool disable_frame_blending);
 	~WindowScreen();

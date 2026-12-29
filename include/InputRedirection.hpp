@@ -471,6 +471,33 @@ public:
 	// L3 / R3 / right stick of a slave that isn't a 3DS, for the virtual mouse
 	void set_remote_pad(bool l3, bool r3, float rx, float ry);
 	TouchState get_touch() const;
+	// Touch key mode: the L3 [0] and R3 [1] assignments, in bottom screen coordinates
+	struct TouchKeys { bool mode = false; bool set[2] = {false, false}; int x[2] = {0, 0}, y[2] = {0, 0};
+		bool pointer = false; int px = 0, py = 0;
+		// Every pixel of the circles and the pointer, as plot(x, y, rgb565) in bottom screen coordinates
+		template<class Plot> void paint(Plot plot) const {
+			for(int i = 0; i < 2; i++)
+				for(int dy = -2; mode && set[i] && (dy <= 2); dy++)
+					for(int dx = -2; dx <= 2; dx++) {
+						const int d = dx * dx + dy * dy;
+						if(d <= 5)
+							plot(x[i] + dx, y[i] + dy, (uint16_t)((d > 2) ? 0 : (i ? 0x07E0 : 0xFFE0)));
+					}
+			for(int dy = -5; pointer && (dy <= 5); dy++) // White cross with a black edge
+				for(int dx = -5; dx <= 5; dx++) {
+					const int a = std::min(std::abs(dx), std::abs(dy)), b = std::max(std::abs(dx), std::abs(dy));
+					if(((a <= 1) && (b <= 4)) || ((a == 0) && (b == 5)))
+						plot(px + dx, py + dy, (uint16_t)(((a == 0) && (b <= 4)) ? 0xFFFF : 0));
+				}
+		}
+	};
+	TouchKeys get_touch_keys() { std::lock_guard<std::mutex> lock(this->mouse_mtx); return this->mouse_state.keys; }
+	// The part of the bottom screen the window shows, to turn the cursor position into coordinates
+	void set_touch_crop(int x, int y, int w, int h) {
+		std::lock_guard<std::mutex> lock(this->mouse_mtx);
+		int *c = this->mouse_state.crop;
+		c[0] = x; c[1] = y; c[2] = w; c[3] = h;
+	}
 	bool is_motion_user_off() const { return this->motion_user_off.load(); }
 	void set_interface_button(int bit, bool pressed);
 
@@ -526,6 +553,11 @@ private:
 	// the windows tell (area, cursor) and the notifications are shared and protected by mouse_mtx.
 	struct MouseState {
 		bool active = false;
+		TouchKeys keys;
+		int crop[4] = {0, 0, 320, 240};
+		bool was[2] = {false, false}, chord = false; // L3, R3 last time; both were down together
+		double clear_seconds = 0.0;
+		int touching = -1; // Which assignment is holding the touch screen
 		double r3_hold_seconds = 0.0, l3_hold_seconds = 0.0;
 		bool r3_need_release = false, l3_need_release = false; // After a switch: ignore the button until released
 		// A click: nothing is sent when the button goes down, so that holding it for a switch doesn't click. It is sent

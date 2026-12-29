@@ -1432,6 +1432,7 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 
 	const bool l3 = raw.active[SLOT_L3];
 	const bool r3 = raw.active[SLOT_R3];
+	const bool down[2] = {l3, r3};
 	const float stick_length = std::sqrt((raw.rx * raw.rx) + (raw.ry * raw.ry));
 	const bool stick_moving = stick_length > MOUSE_STICK_MOVING;
 
@@ -1472,7 +1473,7 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 		this->mouse_backend->move_absolute(x, y, a.desktop_width, a.desktop_height);
 	};
 
-	// ---- Hold R3: virtual mouse on/off. Hold L3: motion data on/off. ----
+	// ---- Hold R3: virtual mouse on/off. Hold L3: touch key mode on/off. ----
 	// The timer only runs while the right stick is not moved when the mouse is on (R3 is its click, moving it is a drag).
 	auto hold = [&](bool pressed, double &seconds, bool &need_release, bool counts) {
 		if(!pressed) {
@@ -1505,7 +1506,7 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 		st.r3_hold_seconds = 0.0;
 		st.r3_need_release = false;
 	}
-	else if(hold(r3, st.r3_hold_seconds, st.r3_need_release, (!st.active) || (!stick_moving))) {
+	else if((!st.keys.mode) && hold(r3, st.r3_hold_seconds, st.r3_need_release, (!st.active) || (!stick_moving))) {
 		if(st.active) {
 			release_buttons();
 			st.active = false;
@@ -1539,22 +1540,80 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 		}
 	}
 
-	if(hold(l3, st.l3_hold_seconds, st.l3_need_release, (!st.active) || (!stick_moving))) {
-		// cfg already has the motion data off while it is turned off with L3, so that doesn't count as the setting
-		if((!cfg.motion_enabled) && (!this->motion_user_off.load()))
-			this->notify("Motion data is turned off in the settings (motion_enabled)", 2);
-		else if(this->motion_user_off.load()) {
-			this->motion_user_off = false;
-			this->notify("Motion data on", 1);
+	// Both held in touch key mode: forget both assignments
+	if(l3 && r3) st.chord = true;
+	st.clear_seconds = (st.keys.mode && l3 && r3) ? st.clear_seconds + dt : 0.0;
+	if(st.clear_seconds >= 1.0 && !st.l3_need_release) {
+		st.keys.set[0] = st.keys.set[1] = false;
+		st.l3_need_release = st.r3_need_release = true;
+		this->notify("L3 and R3 assignments removed", 0);
+	}
+
+	if(cfg.virtual_mouse && hold(l3, st.l3_hold_seconds, st.l3_need_release, (!r3) && ((!st.active) || (!stick_moving)))) {
+		release_buttons();
+		if(st.keys.mode) {
+			st.keys.mode = st.active = false;
+			this->notify("Touch key mode off", 0);
 		}
-		else {
-			this->motion_user_off = true;
-			this->notify("Motion data off", 0);
+		else { // Has its own pointer, so it needs neither the system one nor a bottom screen on the window
+			if(!st.active)
+				st.u = st.v = 0.5;
+			st.keys.mode = st.active = true;
+			this->notify("Touch key mode: right stick = pointer, L3 / R3 = assign, both = clear", 1);
+		}
+		this->mouse_mode_active = st.active;
+		this->mouse_mode_flag = st.active;
+	}
+	if(!st.active)
+		st.keys.mode = false;
+
+	// Short press in touch key mode: assign (on release, so that holding doesn't)
+	for(int i = 0; i < 2; i++) {
+		const bool need_release = i ? st.r3_need_release : st.l3_need_release;
+		if(st.keys.mode && st.was[i] && (!down[i]) && (!st.chord) && (!need_release)) {
+			st.keys.set[i] = true;
+			st.keys.x[i] = st.crop[0] + (int)std::lround(st.u * (st.crop[2] - 1));
+			st.keys.y[i] = st.crop[1] + (int)std::lround(st.v * (st.crop[3] - 1));
+			this->notify(std::string(i ? "R3" : "L3") + " assigned", 1);
+		}
+		st.was[i] = down[i];
+	}
+	if((!l3) && (!r3))
+		st.chord = false;
+
+	st.keys.pointer = st.active && (st.keys.mode || area_is_current());
+	auto place_pointer = [&]() {
+		st.keys.px = st.crop[0] + (int)std::lround(st.u * (st.crop[2] - 1));
+		st.keys.py = st.crop[1] + (int)std::lround(st.v * (st.crop[3] - 1));
+	};
+	place_pointer();
+
+	// Normal mode: the assigned spot is touched for as long as the button is held (the sender holds mtx here)
+	if(st.touching >= 0 && (st.active || (!down[st.touching]))) {
+		this->touch.pressed = false;
+		st.touching = -1;
+	}
+	for(int i = 0; i < 2; i++) {
+		if((!st.active) && (st.touching < 0) && down[i] && st.keys.set[i] && !(i ? st.r3_need_release : st.l3_need_release)) {
+			this->touch = {true, st.keys.x[i], st.keys.y[i]};
+			st.touching = i;
 		}
 	}
 
 	if(!st.active) {
 		st.was_unbounded = false;
+		return;
+	}
+
+	if(st.keys.mode) {
+		if(stick_moving) {
+			const double length = std::min(stick_length, 1.0f);
+			const double step = length * length * cfg.virtual_mouse_speed * dt / stick_length;
+			st.u = std::min(std::max(st.u + raw.rx * step, 0.0), 1.0);
+			st.v = std::min(std::max(st.v - raw.ry * step * st.crop[2] / st.crop[3], 0.0), 1.0);
+			place_pointer();
+		}
+		raw.rx = raw.ry = 0.0f; // Not the C stick while it moves the pointer
 		return;
 	}
 
@@ -1706,8 +1765,8 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 		sent_state = want_sent;
 	};
 	bool left_sent = st.left_sent, right_sent = st.right_sent;
-	update_click(st.left, r3, st.r3_need_release, left_sent, right_sent, true);
-	update_click(st.right, l3, st.l3_need_release || (!cfg.virtual_mouse_right_click), right_sent, left_sent, false);
+	update_click(st.left, r3, st.r3_need_release || st.keys.mode, left_sent, right_sent, true);
+	update_click(st.right, l3, st.l3_need_release || st.keys.mode || (!cfg.virtual_mouse_right_click), right_sent, left_sent, false);
 	if((left_sent != st.left_sent) || (right_sent != st.right_sent)) {
 		this->mouse_backend->set_buttons(left_sent, right_sent);
 		st.left_sent = left_sent;

@@ -1140,6 +1140,14 @@ static int mainVideoOutputCall(AudioData* audio_data, CaptureData* capture_data,
 						blank_out = true;
 					else {
 						video_data_type = data_buffer->buffer_video_data_type;
+						{
+							// Touch keys and their pointer stay inside the bottom picture, shown on a window or not
+							const CropData *bot = (frontend_data.joint_screen->m_info.window_enabled ? frontend_data.joint_screen : frontend_data.bot_screen)->current_crop();
+							if((bot->bot_width > 0) && (bot->bot_height > 0))
+								ir_manager.set_touch_crop(bot->bot_x, HEIGHT_3DS - bot->bot_y - bot->bot_height, bot->bot_width, bot->bot_height);
+							else
+								ir_manager.set_touch_crop(0, 0, BOT_WIDTH_3DS, HEIGHT_3DS);
+						}
 						bool conversion_success = convertVideoToOutput(out_buf, endianness, data_buffer, &capture_data->status, frontend_data.display_data.interleaved_3d);
 						if(!conversion_success)
 							UpdateOutText(out_text_data, "", "Video conversion failed...", TEXT_KIND_NORMAL);
