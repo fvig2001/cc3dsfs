@@ -8,6 +8,7 @@
 // InputRedirectionSFML.cpp.
 
 #include "DsControls.hpp"
+#include "Remap.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -179,6 +180,7 @@ struct Config {
 	bool mirror_auto_ip = true;
 	// Audio output the slave's microphone is played on (see MicOutput.hpp). Empty: system default
 	std::string mic_output_device;
+	RemapTable remap{}; // ZL/ZR/right stick reassignment, applied by the Android client
 	int mic_gain_db = 0;  // Boost for the client's microphone, limited so it can't clip
 	int mirror_interval_ms = DEFAULT_MIRROR_INTERVAL_MS;
 	float gyro_counts_per_dps = 14.375f; // 3DS raw gyro units per degree per second
@@ -408,6 +410,7 @@ public:
 	int save(const std::string &path) const;
 	// Where changes made from the menus are written to (empty = don't autosave).
 	void set_autosave_path(const std::string &path);
+	std::string get_autosave_path() const;
 	// Applies the config and, if an autosave path is set, writes it to disk right away.
 	// Returns false if the file could not be written (the config is still applied).
 	bool update_config_and_save(const Config &config);
@@ -469,20 +472,47 @@ public:
 	void set_slave_pause(bool paused);
 	bool is_slave_pause() const;
 	// L3 / R3 / right stick of a slave that isn't a 3DS, for the virtual mouse
-	void set_remote_pad(bool l3, bool r3, float rx, float ry);
+	void set_remote_pad(bool l3, bool r3, float rx, float ry, int dpad = 0);
 	TouchState get_touch() const;
 	// Touch key mode: the L3 [0] and R3 [1] assignments, in bottom screen coordinates
-	struct TouchKeys { bool mode = false; bool set[2] = {false, false}; int x[2] = {0, 0}, y[2] = {0, 0};
+	struct TouchKeys : TouchSet { bool mode = false;
 		bool pointer = false; int px = 0, py = 0;
-		// Every pixel of the circles and the pointer, as plot(x, y, rgb565) in bottom screen coordinates
+		// Every pixel of the marks and the pointer, as plot(x, y, rgb565) in bottom screen coordinates.
+		// A tap is a circle, a slide an arrow to where it ends. L3 is yellow, R3 green, both edged in black.
 		template<class Plot> void paint(Plot plot) const {
-			for(int i = 0; i < 2; i++)
-				for(int dy = -2; mode && set[i] && (dy <= 2); dy++)
-					for(int dx = -2; dx <= 2; dx++) {
-						const int d = dx * dx + dy * dy;
-						if(d <= 5)
-							plot(x[i] + dx, y[i] + dy, (uint16_t)((d > 2) ? 0 : (i ? 0x07E0 : 0xFFE0)));
+			for(int i = 0; i < 2; i++) {
+				if((!mode) || (!set[i]))
+					continue;
+				const uint16_t color = i ? 0x07E0 : 0xFFE0;
+				if(dir[i] == 0) {
+					for(int dy = -2; dy <= 2; dy++)
+						for(int dx = -2; dx <= 2; dx++) {
+							const int d = dx * dx + dy * dy;
+							if(d <= 5)
+								plot(x[i] + dx, y[i] + dy, (uint16_t)((d > 2) ? 0 : color));
+						}
+					continue;
+				}
+				const int sx = dir_x(dir[i]), sy = dir_y(dir[i]);
+				const int ex = x[i] + sx * SLIDE_PIXELS, ey = y[i] + sy * SLIDE_PIXELS;
+				std::vector<std::pair<int, int>> line;
+				for(int n = 0; n <= SLIDE_PIXELS; n++)
+					line.push_back({x[i] + sx * n, y[i] + sy * n});
+				const bool diagonal = (sx != 0) && (sy != 0);
+				for(int n = 1; n <= (diagonal ? 7 : 5); n++)
+					for(int side = -1; side <= 1; side += 2) {
+						if(diagonal)
+							line.push_back({(side < 0) ? ex - sx * n : ex, (side < 0) ? ey : ey - sy * n});
+						else
+							line.push_back({ex - sx * n + (sy ? side * n : 0), ey - sy * n + (sx ? side * n : 0)});
 					}
+				for(const auto &p : line) // The edge first, so the color stays on top of it
+					for(int dy = -1; dy <= 1; dy++)
+						for(int dx = -1; dx <= 1; dx++)
+							plot(p.first + dx, p.second + dy, (uint16_t)0);
+				for(const auto &p : line)
+					plot(p.first, p.second, color);
+			}
 			for(int dy = -5; pointer && (dy <= 5); dy++) // White cross with a black edge
 				for(int dx = -5; dx <= 5; dx++) {
 					const int a = std::min(std::abs(dx), std::abs(dy)), b = std::max(std::abs(dx), std::abs(dy));
@@ -492,6 +522,10 @@ public:
 		}
 	};
 	TouchKeys get_touch_keys() { std::lock_guard<std::mutex> lock(this->mouse_mtx); return this->mouse_state.keys; }
+	void set_touch_keys(const TouchSet &keys) {
+		std::lock_guard<std::mutex> lock(this->mouse_mtx);
+		static_cast<TouchSet&>(this->mouse_state.keys) = keys;
+	}
 	// The part of the bottom screen the window shows, to turn the cursor position into coordinates
 	void set_touch_crop(int x, int y, int w, int h) {
 		std::lock_guard<std::mutex> lock(this->mouse_mtx);
@@ -536,6 +570,8 @@ private:
 	bool input_dirty = false; // Something changed: send now instead of waiting for the next tick
 	std::atomic<bool> slave_pause{false};
 	std::atomic<bool> slave_takes_touch{false}; // Window clicks are forwarded to the slave
+	std::atomic<bool> sliding{false};
+	int remote_dpad = 0, remote_dpad_now = 0; // Guarded by mtx
 	bool remote_l3 = false, remote_r3 = false;  // Guarded by mtx, like the two below
 	float remote_rx = 0.0f, remote_ry = 0.0f;
 	std::chrono::steady_clock::time_point remote_time{};
@@ -558,6 +594,8 @@ private:
 		bool was[2] = {false, false}, chord = false; // L3, R3 last time; both were down together
 		double clear_seconds = 0.0;
 		int touching = -1; // Which assignment is holding the touch screen
+		int held_dir[2] = {0, 0}; // D-pad direction seen while L3 / R3 is down
+		std::chrono::steady_clock::time_point slide_start{};
 		double r3_hold_seconds = 0.0, l3_hold_seconds = 0.0;
 		bool r3_need_release = false, l3_need_release = false; // After a switch: ignore the button until released
 		// A click: nothing is sent when the button goes down, so that holding it for a switch doesn't click. It is sent

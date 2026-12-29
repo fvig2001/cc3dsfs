@@ -2100,7 +2100,7 @@ void WindowScreen::ir_window_origin_on_desktop(int &x, int &y) {
 void WindowScreen::ir_publish_menu_state() {
 	if((this->shared_data == NULL) || (this->shared_data->ir_manager == NULL))
 		return;
-	const bool menu_open = this->m_win.isOpen() && (this->curr_menu != DEFAULT_MENU_TYPE);
+	const bool menu_open = this->m_win.isOpen() && (this->curr_menu != DEFAULT_MENU_TYPE) && (this->curr_menu != REMAP_MENU_TYPE); // The remap screen keeps the cursor on the bottom screen
 	const auto now = std::chrono::steady_clock::now();
 	if(menu_open && this->ir_menu_reported && (std::chrono::duration<double>(now - this->ir_menu_reported_time).count() < 0.1))
 		return;

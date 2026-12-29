@@ -100,8 +100,8 @@ extern "C" {
 #define BMP_TYPE_FRAGMENT         3
 #define BMP_TYPE_NACK             4
 #define BMP_TYPE_BYE              5
-#define BMP_TYPE_PAD              6   /* client -> PC, 14 bytes: +8 u8 bit0 L3 bit1 R3, +10 s16 rx, +12 s16 ry (up = +) */
-#define BMP_TYPE_STATE            7   /* PC -> client, 14 bytes: +8 u8 bit0 mouse on, bit1 touching, bit2 motion off, +10 u16 x, +12 u16 y */
+#define BMP_TYPE_PAD              6   /* client -> PC, 14 bytes: +8 u8 bit0 L3 bit1 R3, +9 u8 D-pad (right, left, up, down), +10 s16 rx, +12 s16 ry (up = +) */
+#define BMP_TYPE_STATE            7   /* PC -> client, 14 bytes: +8 u8 bit0 mouse on, bit1 touching, bit2 motion off, bit3 touch key mode, +10 u16 x, +12 u16 y */
 #define BMP_TYPE_MIC              8   /* client -> PC: +8 u32 seq, +12 u16 sample_rate, +14 u16 count, +16 count x s16 mono */
 #define BMP_TYPE_TOP_FRAGMENT     9
 #define BMP_TYPE_TOP_NACK         10
@@ -140,6 +140,11 @@ extern "C" {
 #define BMP_FRAGMENT_PAYLOAD      1200
 #define BMP_MAX_PACKET_SIZE       (BMP_FRAGMENT_HEADER_SIZE + BMP_FRAGMENT_PAYLOAD)
 
+/* REMAP PC -> client, 14 bytes: +8 6 x u8, what ZL, ZR, right stick up, down, left, right do (see Remap.hpp).
+ * Sent with every REPLY to a client that sets BMP_REQ_REMAP. */
+#define BMP_TYPE_REMAP            14
+#define BMP_REMAP_SIZE            14
+#define BMP_REQ_REMAP             128
 #define BMP_REQ_CROP              64   /* client takes cropped pictures; header +6/+7 = origin */
 #define BMP_WIDTH                 320
 #define BMP_HEIGHT                240

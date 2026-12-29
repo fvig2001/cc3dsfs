@@ -36,6 +36,16 @@ static const InputRedirectionMenuOptionInfo serial_ds_mode_option = {
 .out_action = IR_MENU_SERIAL_DS_MODE,
 .is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
 
+static const InputRedirectionMenuOptionInfo remap_option = {
+.base_name = "Button Remap (Android)", .false_name = "", .is_selectable = true,
+.out_action = IR_MENU_REMAP,
+.is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
+
+static const InputRedirectionMenuOptionInfo touch_keys_option = {
+.base_name = "Touch Keys (L3/R3)", .false_name = "", .is_selectable = true,
+.out_action = IR_MENU_TOUCH_KEYS,
+.is_inc = false, .dec_str = "", .inc_str = "", .inc_out_action = IR_MENU_NO_ACTION};
+
 // Speed of the virtual mouse cursor (widths of the bottom screen per second at full tilt of the right stick)
 static const InputRedirectionMenuOptionInfo mouse_speed_option = {
 .base_name = "Virtual Mouse Speed", .false_name = "", .is_selectable = true,
@@ -96,6 +106,8 @@ static const InputRedirectionMenuOptionInfo* pollable_options[] = {
 &ip_address_option,
 &serial_home_option,
 &serial_ds_mode_option,
+&remap_option,
+&touch_keys_option,
 &mouse_speed_option,
 &mouse_right_click_option,
 &mirror_ip_option,
@@ -137,9 +149,11 @@ void InputRedirectionMenu::class_setup() {
 	this->show_title = true;
 }
 
-void InputRedirectionMenu::insert_data() {
+void InputRedirectionMenu::insert_data(bool show_remap) {
 	this->num_enabled_options = 0;
 	for(size_t i = 0; i < NUM_TOTAL_MENU_OPTIONS; i++) {
+		if(((pollable_options[i] == &remap_option) || (pollable_options[i] == &touch_keys_option)) && (!show_remap))
+			continue;
 		this->options_indexes[this->num_enabled_options] = (int)i;
 		this->num_enabled_options++;
 	}
@@ -230,6 +244,10 @@ void InputRedirectionMenu::prepare(float menu_scaling_factor, int view_size_x, i
 				this->labels[index]->setText(this->setTextOptionString(real_index, shown));
 				break;
 			}
+			case IR_MENU_REMAP:
+			case IR_MENU_TOUCH_KEYS:
+				this->labels[index]->setText(this->get_string_option(real_index, DEFAULT_ACTION));
+				break;
 			default: {
 				const int axis = (pollable_options[option_index]->out_action - IR_MENU_AXIS_FIRST) / 2;
 				if((pollable_options[option_index]->out_action < IR_MENU_AXIS_FIRST) || (axis >= 6))

@@ -630,6 +630,11 @@ void BottomMirror::thread_main() {
 		else if(slave_paused_input) // connected: check often whether the sender is free
 			timeout_ms = 1;
 
+		// A slide lasts a quarter of a second: with touch keys set, look at the touch often enough to forward it
+		const TouchSet touch_keys = this->manager->get_touch_keys();
+		if(slave_paused_input && (touch_keys.set[0] || touch_keys.set[1]))
+			timeout_ms = std::min(timeout_ms, 5);
+
 		if(sock != MIRROR_INVALID_SOCK) {
 			fd_set readable;
 			FD_ZERO(&readable);
@@ -704,6 +709,12 @@ void BottomMirror::thread_main() {
 								serial_state[8] = (this->manager->is_serial_connected() ? 1 : 0) | (cfg.serial_home ? 2 : 0) | (cfg.serial_ds_mode ? 4 : 0);
 								sendto(sock, (const char*)serial_state, sizeof(serial_state), 0, (const sockaddr*)&from, sizeof(from));
 							}
+							if(peer_flags & BMP_REQ_REMAP) {
+								uint8_t remap[BMP_REMAP_SIZE] = {0};
+								bmp_write_common(remap, BMP_TYPE_REMAP);
+								std::copy(cfg.remap.begin(), cfg.remap.end(), remap + 8);
+								sendto(sock, (const char*)remap, sizeof(remap), 0, (const sockaddr*)&from, sizeof(from));
+							}
 							const bool fast = (peer_flags & BMP_REQ_FAST) != 0;
 							this->jpeg_peer = (peer_flags & BMP_REQ_JPEG) != 0;
 							if(this->fast_peer.exchange(fast) != fast) {
@@ -720,7 +731,7 @@ void BottomMirror::thread_main() {
 					else if((type == BMP_TYPE_PAD) && is_slave && (received >= 14)) {
 						const float rx = (int16_t)bmp_get16(buffer + 10) / 32767.0f;
 						const float ry = (int16_t)bmp_get16(buffer + 12) / 32767.0f;
-						this->manager->set_remote_pad((buffer[8] & 1) != 0, (buffer[8] & 2) != 0, rx, ry);
+						this->manager->set_remote_pad((buffer[8] & 1) != 0, (buffer[8] & 2) != 0, rx, ry, buffer[9]);
 					}
 					else if((type == BMP_TYPE_SERIAL_PAD) && is_slave && (received >= BMP_SERIAL_PAD_SIZE)) {
 						SerialState pad;
@@ -784,7 +795,7 @@ void BottomMirror::thread_main() {
 			const TouchState touch = this->manager->get_touch();
 			uint8_t state[14] = {0};
 			bmp_write_common(state, BMP_TYPE_STATE);
-			state[8] = (this->manager->is_mouse_mode_active() ? 1 : 0) | (touch.pressed ? 2 : 0) | (this->manager->is_motion_user_off() ? 4 : 0);
+			state[8] = (this->manager->is_mouse_mode_active() ? 1 : 0) | (touch.pressed ? 2 : 0) | (this->manager->is_motion_user_off() ? 4 : 0) | (this->manager->get_touch_keys().mode ? 8 : 0);
 			bmp_put16(state + 10, (uint16_t)std::max(touch.x, 0));
 			bmp_put16(state + 12, (uint16_t)std::max(touch.y, 0));
 			if((memcmp(state, last_state, sizeof(state)) != 0) || (after - last_state_time >= std::chrono::milliseconds(200))) {

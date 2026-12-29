@@ -125,6 +125,7 @@ void WindowScreen::init_menus() {
 	this->extra_menu = new ExtraSettingsMenu(this->text_rectangle_pool);
 	this->input_redirection_menu = new InputRedirectionMenu(this->text_rectangle_pool);
 	this->input_redirection_ip_menu = new InputRedirectionIPMenu(this->text_rectangle_pool);
+	this->remap_menu = new RemapMenu(&this->text_font);
 	this->status_menu = new StatusMenu(this->text_rectangle_pool);
 	this->license_menu = new LicenseMenu(this->text_rectangle_pool);
 	this->shortcut_menu = new ShortcutMenu(this->text_rectangle_pool);
@@ -163,6 +164,7 @@ void WindowScreen::destroy_menus() {
 	delete this->extra_menu;
 	delete this->input_redirection_menu;
 	delete this->input_redirection_ip_menu;
+	delete this->remap_menu;
 	delete this->status_menu;
 	delete this->license_menu;
 	delete this->shortcut_menu;
@@ -1230,7 +1232,7 @@ void WindowScreen::setup_input_redirection_menu(bool reset_data) {
 		return;
 	if(this->curr_menu != INPUT_REDIRECTION_MENU_TYPE) {
 		this->switch_to_menu(INPUT_REDIRECTION_MENU_TYPE, this->input_redirection_menu, reset_data);
-		this->input_redirection_menu->insert_data();
+		this->input_redirection_menu->insert_data(this->m_stype != ScreenType::TOP);
 	}
 }
 
@@ -1242,6 +1244,20 @@ void WindowScreen::setup_input_redirection_ip_menu(bool reset_data) {
 		this->input_redirection_ip_menu->set_title(this->ir_ip_menu_for_mirror ? "3DS Slave IP Address" : "3DS IP Address");
 		this->input_redirection_ip_menu->insert_data();
 	}
+}
+
+// Only for windows showing the bottom screen, which it is drawn into
+void WindowScreen::setup_remap_menu(bool touch_keys) {
+	if((!this->can_setup_menu()) || (this->m_stype == ScreenType::TOP) || (this->shared_data->ir_manager == NULL))
+		return;
+	std::string path = this->shared_data->ir_manager->get_autosave_path();
+	if(!path.empty())
+		path = path.substr(0, path.find_last_of("/\\") + 1) + (touch_keys ? "input_redirection_touch.cfg" : "input_redirection_remaps.cfg");
+	if(touch_keys)
+		this->remap_menu->open_touch(this->shared_data->ir_manager->get_touch_keys(), path);
+	else
+		this->remap_menu->open(this->shared_data->ir_manager->get_config().remap, path);
+	this->switch_to_menu(REMAP_MENU_TYPE, this->remap_menu);
 }
 
 // Applies a changed Input Redirection config and saves it to input_redirection.cfg right away
@@ -1812,7 +1828,13 @@ void WindowScreen::poll(bool do_everything) {
 				this->no_menu_poll(event_data);
 			continue;
 		}
-		if(!this->loaded_menu_ptr->poll(event_data))
+		if(this->loaded_menu == REMAP_MENU_TYPE) {
+			if((event_data.type != EVENT_MOUSE_BTN_PRESSED) || (event_data.mouse_button != sf::Mouse::Button::Left))
+				continue;
+			if(!this->remap_menu->click(this->m_win.mapPixelToCoords({event_data.mouse_x, event_data.mouse_y}, this->m_view)))
+				continue;
+		}
+		else if(!this->loaded_menu_ptr->poll(event_data))
 			continue;
 
 		switch(this->loaded_menu) {
@@ -2326,6 +2348,20 @@ void WindowScreen::poll(bool do_everything) {
 				}
 				this->loaded_menu_ptr->reset_output_option();
 				break;
+			case REMAP_MENU_TYPE:
+				if((this->remap_menu->selected_action == RemapMenu::ACTION_CHANGED) && this->remap_menu->is_touch())
+					this->shared_data->ir_manager->set_touch_keys(this->remap_menu->get_touch());
+				else if(this->remap_menu->selected_action == RemapMenu::ACTION_CHANGED) {
+					ir::Config ir_config = this->shared_data->ir_manager->get_config();
+					ir_config.remap = this->remap_menu->get_table();
+					this->input_redirection_apply(ir_config);
+				}
+				else if(this->remap_menu->selected_action == RemapMenu::ACTION_BACK) {
+					this->setup_input_redirection_menu();
+					done = true;
+				}
+				this->loaded_menu_ptr->reset_output_option();
+				break;
 			case INPUT_REDIRECTION_MENU_TYPE:
 				switch(this->input_redirection_menu->selected_index) {
 					case IR_MENU_BACK:
@@ -2352,6 +2388,14 @@ void WindowScreen::poll(bool do_everything) {
 						break;
 					case IR_MENU_SERIAL_DS_MODE:
 						this->input_redirection_serial_toggle(&ir::Config::serial_ds_mode);
+						break;
+					case IR_MENU_REMAP:
+						this->setup_remap_menu();
+						done = true;
+						break;
+					case IR_MENU_TOUCH_KEYS:
+						this->setup_remap_menu(true);
+						done = true;
 						break;
 					case IR_MENU_MIRROR_AUTO_IP:
 						this->input_redirection_mirror_auto_ip_change();
@@ -3242,6 +3286,16 @@ void WindowScreen::prepare_menu_draws(int view_size_x, int view_size_y) {
 			{
 				ir::Config ir_config = (this->shared_data->ir_manager != NULL) ? this->shared_data->ir_manager->get_config() : ir::Config();
 				this->input_redirection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y, ir_config.enabled, ir_config.ip, ir_config.virtual_mouse_speed, ir_config.virtual_mouse_right_click, ir_config.mirror_ip, ir_config.mirror_auto_ip, ir_config.mirror_interval_ms, ir_config.mic_output_device, ir_config.accel_map, ir_config.gyro_map, ir_config.serial_home, ir_config.serial_ds_mode, ir_config.mic_gain_db);
+			}
+			break;
+		case REMAP_MENU_TYPE:
+			{
+				int x, y, width, height, window_width, window_height;
+				if(this->ir_bottom_screen_local_area(x, y, width, height, window_width, window_height)) {
+					const sf::Vector2f from = this->m_win.mapPixelToCoords({x, y}, this->m_view);
+					const sf::Vector2f to = this->m_win.mapPixelToCoords({x + width, y + height}, this->m_view);
+					this->remap_menu->set_area(sf::FloatRect(from, to - from));
+				}
 			}
 			break;
 		case INPUT_REDIRECTION_IP_MENU_TYPE:

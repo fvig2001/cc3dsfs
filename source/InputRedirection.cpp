@@ -304,6 +304,7 @@ int save_config(const std::string &path, const Config &config) {
 	file << "mirror_auto_ip=" << config.mirror_auto_ip << std::endl;
 	file << "mic_output_device=" << config.mic_output_device << std::endl;
 	file << "mic_gain_db=" << config.mic_gain_db << std::endl;
+	file << "remap=" << format_remap(config.remap) << std::endl;
 	file << "mirror_interval_ms=" << config.mirror_interval_ms << std::endl;
 	file << "motion_enabled=" << config.motion_enabled << std::endl;
 	file << "sdl_buttons=" << config.sdl_buttons << std::endl;
@@ -364,6 +365,7 @@ SettingResult apply_config_setting(Config &config, const std::string &key, const
 	if(key == "send_rate_hz") return set_int(config.send_rate_hz, MIN_SEND_RATE_HZ, MAX_SEND_RATE_HZ);
 	if(key == "mirror_enabled") return SettingResult::APPLIED; // Old setting: it is the slave 3DS that decides now. Ignored.
 	if(key == "mirror_ip") { config.mirror_ip = value; return SettingResult::APPLIED; }
+	if(key == "remap") return parse_remap(value, config.remap) ? SettingResult::APPLIED : SettingResult::BAD_VALUE;
 	if(key == "mic_gain_db") return set_int(config.mic_gain_db, 0, 36);
 	if(key == "mic_output_device") { config.mic_output_device = value; return SettingResult::APPLIED; }
 	if(key == "mirror_auto_ip") return set_bool(config.mirror_auto_ip);
@@ -869,7 +871,7 @@ std::string format_joycon_pair(const JoyconPair &pair) {
 bool is_profile_setting_allowed(const std::string &key) {
 	// The connection to the 3DS is not something that depends on the controller
 	return (key.rfind("serial_", 0) != 0) && (key != "enabled") && (key != "ip") && (key != "send_rate_hz") && (key != "touch_enabled") &&
-		(key != "mirror_enabled") && (key != "mirror_ip") && (key != "mirror_auto_ip") && (key != "mirror_interval_ms") && (key != "mic_output_device") && (key != "mic_gain_db") && (key != "whoosh_path");
+		(key != "mirror_enabled") && (key != "mirror_ip") && (key != "mirror_auto_ip") && (key != "mirror_interval_ms") && (key != "mic_output_device") && (key != "mic_gain_db") && (key != "whoosh_path") && (key != "remap");
 }
 
 static std::string trim_text(const std::string &text) {
@@ -1102,6 +1104,11 @@ int Manager::save(const std::string &path) const {
 	return save_config(path, this->get_config());
 }
 
+std::string Manager::get_autosave_path() const {
+	std::lock_guard<std::mutex> lock(this->mtx);
+	return this->autosave_path;
+}
+
 void Manager::set_autosave_path(const std::string &path) {
 	std::lock_guard<std::mutex> lock(this->mtx);
 	this->autosave_path = path;
@@ -1208,10 +1215,11 @@ void Manager::set_slave_pause(bool paused) {
 	this->cv.notify_one(); // The sender notices at once
 }
 
-void Manager::set_remote_pad(bool l3, bool r3, float rx, float ry) {
+void Manager::set_remote_pad(bool l3, bool r3, float rx, float ry, int dpad) {
 	{
 		std::lock_guard<std::mutex> lock(this->mtx);
 		this->remote_l3 = l3;
+		this->remote_dpad = dpad & 15;
 		this->remote_r3 = r3;
 		this->remote_rx = rx;
 		this->remote_ry = ry;
@@ -1567,6 +1575,22 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 	if(!st.active)
 		st.keys.mode = false;
 
+	// The direction for a slide: the D-pad while the button is down. The one with most keys is kept, so a
+	// diagonal survives its two keys being let go one after the other.
+	static const Slot DPAD[4] = {SLOT_RIGHT, SLOT_LEFT, SLOT_UP, SLOT_DOWN}; // Order of the DIR_ bits
+	int dpad = this->remote_dpad_now;
+	for(int b = 0; b < 4; b++)
+		if(raw.active[DPAD[b]])
+			dpad |= 1 << b;
+	auto keys_in = [](int d) { return (dir_x(d) != 0) + (dir_y(d) != 0); };
+	const bool pressed_now[2] = {l3 && !st.was[0], r3 && !st.was[1]};
+	for(int i = 0; i < 2; i++) {
+		if(pressed_now[i])
+			st.held_dir[i] = 0;
+		if(down[i] && (keys_in(dpad) > 0) && (keys_in(dpad) >= keys_in(st.held_dir[i])))
+			st.held_dir[i] = dpad;
+	}
+
 	// Short press in touch key mode: assign (on release, so that holding doesn't)
 	for(int i = 0; i < 2; i++) {
 		const bool need_release = i ? st.r3_need_release : st.l3_need_release;
@@ -1574,7 +1598,9 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 			st.keys.set[i] = true;
 			st.keys.x[i] = st.crop[0] + (int)std::lround(st.u * (st.crop[2] - 1));
 			st.keys.y[i] = st.crop[1] + (int)std::lround(st.v * (st.crop[3] - 1));
-			this->notify(std::string(i ? "R3" : "L3") + " assigned", 1);
+			st.keys.dir[i] = st.held_dir[i];
+			st.keys.fit(i);
+			this->notify(std::string(i ? "R3" : "L3") + " assigned" + (st.keys.dir[i] ? ": slide " + dir_name(st.keys.dir[i]) : std::string()), 1);
 		}
 		st.was[i] = down[i];
 	}
@@ -1588,17 +1614,35 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 	};
 	place_pointer();
 
-	// Normal mode: the assigned spot is touched for as long as the button is held (the sender holds mtx here)
-	if(st.touching >= 0 && (st.active || (!down[st.touching]))) {
-		this->touch.pressed = false;
-		st.touching = -1;
-	}
-	for(int i = 0; i < 2; i++) {
-		if((!st.active) && (st.touching < 0) && down[i] && st.keys.set[i] && !(i ? st.r3_need_release : st.l3_need_release)) {
-			this->touch = {true, st.keys.x[i], st.keys.y[i]};
-			st.touching = i;
+	// Normal mode: a tap spot is touched for as long as the button is held. A slide is played once per press:
+	// touch, slide, lift (the sender holds mtx here)
+	static const double SLIDE_HOLD = 0.05, SLIDE_MOVE = 0.15; // Seconds still at each end, and moving
+	if(st.touching >= 0) {
+		const int i = st.touching;
+		const double t = std::chrono::duration<double>(now - st.slide_start).count();
+		bool done = st.active || (!st.keys.set[i]);
+		if(st.keys.dir[i] == 0)
+			done = done || (!down[i]);
+		else
+			done = done || (t >= SLIDE_HOLD * 2 + SLIDE_MOVE);
+		if(done) {
+			this->touch.pressed = false;
+			st.touching = -1;
+		}
+		else if(st.keys.dir[i] != 0) {
+			const double part = std::min(std::max((t - SLIDE_HOLD) / SLIDE_MOVE, 0.0), 1.0) * SLIDE_PIXELS;
+			this->touch = {true, st.keys.x[i] + (int)std::lround(dir_x(st.keys.dir[i]) * part), st.keys.y[i] + (int)std::lround(dir_y(st.keys.dir[i]) * part)};
 		}
 	}
+	for(int i = 0; i < 2; i++) {
+		const bool trigger = st.keys.dir[i] ? pressed_now[i] : down[i];
+		if((!st.active) && (st.touching < 0) && trigger && st.keys.set[i] && !(i ? st.r3_need_release : st.l3_need_release)) {
+			this->touch = {true, st.keys.x[i], st.keys.y[i]};
+			st.touching = i;
+			st.slide_start = now;
+		}
+	}
+	this->sliding = (st.touching >= 0) && (st.keys.dir[st.touching] != 0);
 
 	if(!st.active) {
 		st.was_unbounded = false;
@@ -1614,6 +1658,8 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 			place_pointer();
 		}
 		raw.rx = raw.ry = 0.0f; // Not the C stick while it moves the pointer
+		for(Slot slot : DPAD) // The D-pad chooses slide directions here, the game doesn't get it
+			raw.active[slot] = false;
 		return;
 	}
 
@@ -1975,7 +2021,9 @@ int Manager::build_frame(uint8_t out[MOTION_FRAME_SIZE], bool neutral, const Mot
 	RawState raw = resolve_joystick(used_joystick, cfg);
 	if(cfg.sdl_buttons && motion.pad_valid && sdl_selected)
 		merge_sdl_pad(raw, motion, cfg);
+	this->remote_dpad_now = 0;
 	if(this->slave_pause.load() && (std::chrono::steady_clock::now() - this->remote_time < std::chrono::milliseconds(700))) {
+		this->remote_dpad_now = this->remote_dpad;
 		raw.active[SLOT_L3] = raw.active[SLOT_L3] || this->remote_l3;
 		raw.active[SLOT_R3] = raw.active[SLOT_R3] || this->remote_r3;
 		if((this->remote_rx * this->remote_rx + this->remote_ry * this->remote_ry) > (raw.rx * raw.rx + raw.ry * raw.ry)) {
@@ -2256,7 +2304,9 @@ void Manager::thread_main() {
 		// Fixed-rate schedule (absolute deadlines, so the rate doesn't drift with the time spent sending),
 		// cut short when an input changes.
 		const int rate = std::min(std::max(cfg.send_rate_hz, MIN_SEND_RATE_HZ), MAX_SEND_RATE_HZ);
-		const auto period = std::chrono::microseconds(1000000 / rate);
+		auto period = std::chrono::microseconds(1000000 / rate);
+		if(this->sliding.load()) // Enough frames for the game to see the movement
+			period = std::min(period, std::chrono::microseconds(8000));
 		next_tick += period;
 		const auto now = std::chrono::steady_clock::now();
 		if(next_tick < now)

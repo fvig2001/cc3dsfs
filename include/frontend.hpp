@@ -28,6 +28,7 @@
 #include "ExtraSettingsMenu.hpp"
 #include "InputRedirectionMenu.hpp"
 #include "InputRedirectionIPMenu.hpp"
+#include "RemapMenu.hpp"
 #include "InputRedirection.hpp"
 #include "StatusMenu.hpp"
 #include "LicenseMenu.hpp"
@@ -231,6 +232,7 @@ private:
 	ExtraSettingsMenu *extra_menu;
 	InputRedirectionMenu *input_redirection_menu;
 	InputRedirectionIPMenu *input_redirection_ip_menu;
+	RemapMenu *remap_menu;
 	bool ir_ip_menu_for_mirror = false; // The IP editor is changing the slave 3DS address instead of the target one
 	StatusMenu *status_menu;
 	LicenseMenu *license_menu;
@@ -467,6 +469,7 @@ private:
 	void setup_extra_menu(bool reset_data = true);
 	void setup_input_redirection_menu(bool reset_data = true);
 	void setup_input_redirection_ip_menu(bool reset_data = true);
+	void setup_remap_menu(bool touch_keys = false);
 	void input_redirection_enabled_change();
 	void input_redirection_mirror_auto_ip_change();
 	void input_redirection_mirror_interval_change(int direction);

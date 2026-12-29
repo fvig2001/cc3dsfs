@@ -28,6 +28,8 @@ enum InputRedirectionMenuOutAction{
 	IR_MENU_MIC_GAIN_INC,
 	IR_MENU_SERIAL_HOME,
 	IR_MENU_SERIAL_DS_MODE,
+	IR_MENU_REMAP,
+	IR_MENU_TOUCH_KEYS,
 	// One DEC/INC pair per axis, in this order: accel X, Y, Z, gyro X, Y, Z
 	IR_MENU_AXIS_FIRST,
 	IR_MENU_AXIS_LAST = IR_MENU_AXIS_FIRST + 11,
@@ -39,7 +41,7 @@ public:
 	InputRedirectionMenu(TextRectanglePool* text_pool);
 	~InputRedirectionMenu();
 	void prepare(float scaling_factor, int view_size_x, int view_size_y, bool enabled, const std::string &ip, float mouse_speed, bool mouse_right_click, const std::string &mirror_ip, bool mirror_auto_ip, int mirror_interval_ms, const std::string &mic_device, const ir::AxisMap &accel_map, const ir::AxisMap &gyro_map, bool serial_home, bool serial_ds_mode, int mic_gain_db);
-	void insert_data();
+	void insert_data(bool show_remap);
 	InputRedirectionMenuOutAction selected_index = InputRedirectionMenuOutAction::IR_MENU_NO_ACTION;
 	void reset_output_option();
 protected:
