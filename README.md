@@ -159,6 +159,10 @@ Everything in `/tmp` is gone after a reboot, so the copy has to be done again ea
 
 *Input Redirection > Button Remap (Android)*, in a window that shows the bottom screen, reassigns ZL, ZR and the four right stick directions. The Android client receives the mapping over the Consolizer connection, applies it before sending (with or without a serial pad) and remembers it. It does not change the controllers connected to this computer. Profiles are named with the on-screen keyboard and saved in `input_redirection_remaps.cfg`. The virtual mouse stays on the bottom screen while this menu is open.
 
+### Menus on the Android client
+
+When no window shows the bottom screen (for example only the top screen is on HDMI) and the Android client is connected, menus are laid out at the size of the bottom screen crop (320x240, or 256x192 for DS), shown centered on the window and sent with the mirrored picture. The virtual mouse is then a cross pointer drawn on the client (only while it, or touch key mode, is on): R3 is a left click and L3 a right click, which opens the menu. Use the virtual mouse or a controller: taps on the Android screen still go to the 3DS.
+
 ### Send rate and motion (gyro/accelerometer)
 
 - **Send rate:** frames are now sent at `send_rate_hz` (default 120, range 20-250) on a fixed schedule instead of a fixed 20 Hz, and a button/stick/touch change is sent right away instead of waiting for the next tick. Motion is read on the sender thread, so it doesn't depend on how fast the window is polled.

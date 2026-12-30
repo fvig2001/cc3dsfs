@@ -356,6 +356,10 @@ void WindowScreen::draw(double frame_time, VideoOutputData* out_buf, InputVideoD
 			view_size_x = this->m_width;
 			view_size_y = this->m_height;
 		}
+		if(this->mirror_menu) { // Laid out for the bottom screen, whatever the size of the window
+			view_size_x = (int)this->mirror_size.x;
+			view_size_y = (int)this->mirror_size.y;
+		}
 		this->prepare_menu_draws(view_size_x, view_size_y);
 		this->is_window_factory_done = false;
 		this->is_thread_done = false;
@@ -1830,6 +1834,90 @@ int* WindowScreen::get_crop_index_ptr(ScreenInfo* info) {
 	if(this->display_data->last_connected_ds)
 		crop_ptr = &info->crop_kind_ds;
 	return crop_ptr;
+}
+
+// Menus go to the mirrored screen when an Android client receives it and no window shows the bottom screen
+void WindowScreen::update_mirror_menu() {
+	if((!this->shared_data) || (!this->shared_data->ir_manager))
+		return;
+	ir::Manager *manager = this->shared_data->ir_manager;
+	int x, y, width, height, window_width, window_height;
+	this->shared_data->bottom_on_window[(int)this->m_stype] = (this->m_stype != ScreenType::TOP) && this->ir_bottom_screen_local_area(x, y, width, height, window_width, window_height);
+	bool host = manager->has_menu_peer();
+	for(bool shown : this->shared_data->bottom_on_window)
+		host = host && (!shown);
+	manager->set_mirror_host(host);
+	const bool wanted = host && this->m_win.isOpen();
+	if(wanted) {
+		manager->get_touch_crop(x, y, width, height);
+		this->mirror_size = {(unsigned int)width, (unsigned int)height};
+	}
+	if((!wanted) && this->mirror_published) {
+		manager->set_menu_overlay(ir::MenuOverlay());
+		this->mirror_published = false;
+	}
+	this->mirror_menu = wanted;
+	if(!wanted)
+		return;
+	// The virtual mouse clicks become clicks on this window, where the menu is shown
+	sf::Vector2i origin;
+	int scale;
+	if(!this->mirror_menu_box(origin, scale))
+		return;
+	for(const auto &click : manager->take_mirror_clicks()) {
+		const sf::Vector2i at = origin + sf::Vector2i((int)(click.u * (width - 1)) * scale, (int)(click.v * (height - 1)) * scale);
+		const sf::Mouse::Button button = click.right ? sf::Mouse::Button::Right : sf::Mouse::Button::Left;
+		events_queue.emplace(true, button, at);
+		events_queue.emplace(false, button, at);
+	}
+}
+
+// Where on the window (pixels) the canvas is shown: centered, as large as a whole multiple of it fits
+bool WindowScreen::mirror_menu_box(sf::Vector2i &origin, int &scale) {
+	const sf::Vector2u canvas = this->mirror_size, window = this->m_win.getSize();
+	if((canvas.x == 0) || (canvas.y == 0))
+		return false;
+	scale = (int)std::max(1u, std::min(window.x / canvas.x, window.y / canvas.y));
+	origin = {((int)window.x - (int)canvas.x * scale) / 2, ((int)window.y - (int)canvas.y * scale) / 2};
+	return true;
+}
+
+void WindowScreen::draw_mirror_menu(float menu_scaling_factor) {
+	sf::Vector2i origin;
+	int scale;
+	if(!this->mirror_menu_box(origin, scale))
+		return;
+	ir::Manager *manager = this->shared_data->ir_manager;
+	const bool menu = (this->loaded_menu != DEFAULT_MENU_TYPE) && (this->loaded_menu_ptr != NULL);
+	if(!menu) { // The pointer is painted by the mirror, on top of the menu
+		if(this->mirror_published) {
+			manager->set_menu_overlay(ir::MenuOverlay());
+			this->mirror_published = false;
+		}
+		return;
+	}
+	if((this->mirror_canvas.getSize() != this->mirror_size) && (!this->mirror_canvas.resize(this->mirror_size)))
+		return;
+	this->mirror_canvas.clear(sf::Color::Transparent);
+	this->loaded_menu_ptr->draw(menu_scaling_factor, this->mirror_canvas);
+	this->mirror_canvas.display();
+	sf::Sprite sprite(this->mirror_canvas.getTexture());
+	sprite.setPosition(this->m_win.mapPixelToCoords(origin, this->m_view));
+	const sf::Vector2f end = this->m_win.mapPixelToCoords(origin + sf::Vector2i(scale, scale), this->m_view);
+	sprite.setScale(end - sprite.getPosition());
+	this->m_win.draw(sprite, sf::BlendMode(sf::BlendMode::Factor::One, sf::BlendMode::Factor::OneMinusSrcAlpha));
+	// The pictures sent are far fewer than the frames drawn: reading the canvas back every time is wasted work
+	const auto now = std::chrono::steady_clock::now();
+	if(now - this->mirror_publish_time < std::chrono::milliseconds(30))
+		return;
+	this->mirror_publish_time = now;
+	const sf::Image image = this->mirror_canvas.getTexture().copyToImage();
+	ir::MenuOverlay overlay;
+	overlay.width = (int)image.getSize().x;
+	overlay.height = (int)image.getSize().y;
+	overlay.rgba.assign(image.getPixelsPtr(), image.getPixelsPtr() + (size_t)overlay.width * overlay.height * 4);
+	manager->set_menu_overlay(std::move(overlay));
+	this->mirror_published = true;
 }
 
 void WindowScreen::draw_touch_keys() {

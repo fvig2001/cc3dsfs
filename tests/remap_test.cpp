@@ -43,6 +43,24 @@ static void test_fit_and_arrows() {
 	}
 }
 
+// The menu put on the mirrored picture, at the DS size and the 3DS size
+static void test_overlay() {
+	for(int w : {256, 320}) {
+		const int h = (w == 256) ? 192 : 240;
+		std::vector<uint8_t> picture((size_t)w * h * 2, 0xFF); // White
+		MenuOverlay o; o.width = w; o.height = h; o.rgba.assign((size_t)w * h * 4, 0);
+		o.rgba[0] = 255; o.rgba[3] = 255; // One opaque red pixel
+		const size_t last = o.rgba.size() - 4;
+		o.rgba[last + 3] = 128;           // Half transparent black, bottom right
+		o.blend(picture.data(), w, h, 0, 0);
+		CHECK((picture[0] == 0x00) && (picture[1] == 0xF8));
+		CHECK((picture[2] == 0xFF) && (picture[3] == 0xFF)); // Transparent: untouched
+		const int end = picture[picture.size() - 2] | (picture.back() << 8);
+		CHECK(((end >> 11) >= 14) && ((end >> 11) <= 16));
+		o.blend(picture.data(), w, h, 10, -5); // Partly outside: must not write out of bounds
+	}
+}
+
 // Through the Manager, as with an Android client connected
 static void test_assign_and_play() {
 	Manager m;
@@ -75,9 +93,39 @@ static void test_assign_and_play() {
 	m.stop();
 }
 
+// Menus on the mirrored screen: the pointer only shows while in use, and L3 / R3 click without a system mouse
+static void test_mirror_pointer() {
+	Manager m;
+	Config c; c.virtual_mouse = true; c.mouse_toggle_seconds = 0.2f;
+	m.set_config(c);
+	m.set_slave_pause(true);
+	m.set_mirror_host(true);
+	m.start();
+	auto pad = [&](bool l3, bool r3, int ms) { for(int t = 0; t < ms; t += 20) { m.set_remote_pad(l3, r3, 0, 0); wait_ms(20); } };
+	pad(false, false, 100);
+	CHECK(!m.get_touch_keys().pointer);
+	pad(false, true, 400); pad(false, false, 100); // Hold R3: on
+	CHECK(m.get_touch_keys().pointer);
+	CHECK(m.take_mirror_clicks().empty()); // Switching on is not a click
+	pad(true, false, 60); pad(false, false, 100);
+	pad(false, true, 60); pad(false, false, 100);
+	const auto clicks = m.take_mirror_clicks();
+	CHECK((clicks.size() == 2) && clicks[0].right && (!clicks[1].right));
+	pad(false, true, 400); pad(false, false, 100); // Off
+	CHECK(!m.get_touch_keys().pointer);
+	CHECK(m.take_mirror_clicks().empty());
+	pad(true, false, 400); pad(false, false, 100); // Touch key mode on, and off again
+	CHECK(m.get_touch_keys().pointer);
+	pad(true, false, 400); pad(false, false, 100);
+	CHECK(!m.get_touch_keys().pointer);
+	m.stop();
+}
+
 int main() {
 	test_menu();
+	test_overlay();
 	test_fit_and_arrows();
 	test_assign_and_play();
+	test_mirror_pointer();
 	std::printf("ALL REMAP TESTS PASSED\n");
 }

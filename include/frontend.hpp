@@ -82,6 +82,15 @@ public:
 	ScreenInfo m_info;
 	const CropData* current_crop();
 	void draw_touch_keys();
+	// Menus on the mirrored screen (no window shows the bottom screen)
+	bool mirror_menu = false;
+	sf::RenderTexture mirror_canvas; // Only touched while drawing
+	sf::Vector2u mirror_size{0, 0};
+	std::chrono::steady_clock::time_point mirror_publish_time{};
+	bool mirror_published = false;
+	void update_mirror_menu();
+	bool mirror_menu_box(sf::Vector2i &origin, int &scale);
+	void draw_mirror_menu(float menu_scaling_factor);
 
 	WindowScreen(ScreenType stype, CaptureStatus* capture_status, DisplayData* display_data, SharedData* shared_data, AudioData* audio_data, ConsumerMutex *draw_lock, bool disable_frame_blending);
 	~WindowScreen();

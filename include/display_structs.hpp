@@ -116,6 +116,7 @@ struct SharedData {
 	InputData input_data;
 	volatile bool periodic_connection_try = false;
 	ir::Manager *ir_manager = NULL; // Input redirection to a 3DS. Not owned.
+	bool bottom_on_window[3] = {false, false, false}; // Per ScreenType: whether it is showing the bottom screen
 };
 
 #pragma pack(push, 1)

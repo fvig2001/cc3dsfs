@@ -330,6 +330,15 @@ void BottomMirror::submit(ScreenStream &stream, const uint16_t *pixels) {
 			stream.frame_bytes[i] = (uint8_t)(pixel & 0xFF);
 			stream.frame_bytes[i + 1] = (uint8_t)(pixel >> 8);
 		}
+	// The menu of a window, when no window shows this screen
+	if((&stream == &this->bottom) && this->manager) {
+		const MenuOverlay overlay = this->manager->get_menu_overlay();
+		if(overlay.width > 0) {
+			int x, y, width, height;
+			this->manager->get_touch_crop(x, y, width, height);
+			overlay.blend(stream.frame_bytes.data(), r.w, r.h, x - r.x, y - top_row);
+		}
+	}
 	// Touch key mode marks, so that a client shows them too
 	if((&stream == &this->bottom) && this->manager) {
 		const auto keys = this->manager->get_touch_keys();
@@ -790,6 +799,8 @@ void BottomMirror::thread_main() {
 			this->manager->set_slave_pause(connected);
 		}
 
+		this->manager->set_menu_peer(connected && this->fast_peer.load()); // Only the Android client shows menus
+
 		// Mouse mode and window clicks, for clients that understand it: on change, and 5 times a second
 		if(connected && this->fast_peer.load() && (sock != MIRROR_INVALID_SOCK)) {
 			const TouchState touch = this->manager->get_touch();
@@ -839,6 +850,7 @@ void BottomMirror::thread_main() {
 		this->shared_socket = (long long)MIRROR_INVALID_SOCK;
 	}
 	if(slave_paused_input)
+		this->manager->set_menu_peer(false);
 		this->manager->set_slave_pause(false); // (this program takes its inputs back when it stops)
 	if(sock != MIRROR_INVALID_SOCK) {
 		// Give the sender thread a moment to leave a send in progress

@@ -1524,17 +1524,21 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 		}
 		else {
 			std::string error;
-			if(!this->mouse_backend)
-				this->mouse_backend.reset(create_system_mouse_backend());
-			if(!this->mouse_backend)
-				error = "this system has no virtual mouse support (Linux only)";
-			else if(!this->mouse_backend_open)
-				this->mouse_backend_open = this->mouse_backend->open(error);
-			if(this->mouse_backend_open) {
+			const bool host = this->mirror_host.load(); // Needs no system mouse
+			if(!host) {
+				if(!this->mouse_backend)
+					this->mouse_backend.reset(create_system_mouse_backend());
+				if(!this->mouse_backend)
+					error = "this system has no virtual mouse support (Linux only)";
+				else if(!this->mouse_backend_open)
+					this->mouse_backend_open = this->mouse_backend->open(error);
+			}
+			if(host || this->mouse_backend_open) {
+				st.toggle_used[1] = true;
 				st.active = true;
 				this->mouse_mode_active = true;
 				this->mouse_mode_flag = true;
-				st.u = st.v = 0.0;             // Starts at the top left corner of the bottom screen
+				st.u = st.v = host ? 0.5 : 0.0; // Top left corner of the bottom screen; the drawn pointer starts in the middle
 				st.remainder_x = st.remainder_y = 0.0;
 				st.command_valid = false;
 				st.feedback_ok = false;
@@ -1559,6 +1563,7 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 
 	if(cfg.virtual_mouse && hold(l3, st.l3_hold_seconds, st.l3_need_release, (!r3) && ((!st.active) || (!stick_moving)))) {
 		release_buttons();
+		st.toggle_used[0] = true;
 		if(st.keys.mode) {
 			st.keys.mode = st.active = false;
 			this->notify("Touch key mode off", 0);
@@ -1591,6 +1596,13 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 			st.held_dir[i] = dpad;
 	}
 
+	bool clicked[2] = {false, false}; // Released after a press which did nothing else
+	for(int i = 0; i < 2; i++) {
+		clicked[i] = st.was[i] && (!down[i]) && (!st.chord) && (!st.toggle_used[i]);
+		if(!down[i])
+			st.toggle_used[i] = false;
+	}
+
 	// Short press in touch key mode: assign (on release, so that holding doesn't)
 	for(int i = 0; i < 2; i++) {
 		const bool need_release = i ? st.r3_need_release : st.l3_need_release;
@@ -1607,7 +1619,7 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 	if((!l3) && (!r3))
 		st.chord = false;
 
-	st.keys.pointer = st.active && (st.keys.mode || area_is_current());
+	st.keys.pointer = st.active && (st.keys.mode || this->mirror_host.load() || area_is_current());
 	auto place_pointer = [&]() {
 		st.keys.px = st.crop[0] + (int)std::lround(st.u * (st.crop[2] - 1));
 		st.keys.py = st.crop[1] + (int)std::lround(st.v * (st.crop[3] - 1));
@@ -1661,6 +1673,36 @@ void Manager::update_special_buttons(RawState &raw, const Config &cfg) {
 		for(Slot slot : DPAD) // The D-pad chooses slide directions here, the game doesn't get it
 			raw.active[slot] = false;
 		return;
+	}
+
+	// ---- Virtual mouse on the mirrored screen: moves the drawn pointer, clicks go to the menu ----
+	if(this->mirror_host.load()) {
+		release_buttons();
+		st.command_valid = false;
+		st.was_unbounded = false;
+		if(stick_moving) {
+			const double length = std::min(stick_length, 1.0f);
+			const double step = length * length * cfg.virtual_mouse_speed * dt / stick_length;
+			st.u = std::min(std::max(st.u + raw.rx * step, 0.0), 1.0);
+			st.v = std::min(std::max(st.v - raw.ry * step * st.crop[2] / st.crop[3], 0.0), 1.0);
+			place_pointer();
+			this->mouse_stick_active_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+		}
+		raw.rx = raw.ry = 0.0f;
+		if(clicked[1])
+			this->mirror_clicks.push_back({false, st.u, st.v});
+		if(clicked[0] && cfg.virtual_mouse_right_click)
+			this->mirror_clicks.push_back({true, st.u, st.v});
+		return;
+	}
+	if(!this->mouse_backend_open) { // Switched on while the pointer was the mirrored one
+		std::string error;
+		if(!this->mouse_backend)
+			this->mouse_backend.reset(create_system_mouse_backend());
+		if(this->mouse_backend)
+			this->mouse_backend_open = this->mouse_backend->open(error);
+		if(!this->mouse_backend_open)
+			return;
 	}
 
 	// ---- Virtual mouse is on ----

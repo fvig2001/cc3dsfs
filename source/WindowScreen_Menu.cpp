@@ -1232,7 +1232,7 @@ void WindowScreen::setup_input_redirection_menu(bool reset_data) {
 		return;
 	if(this->curr_menu != INPUT_REDIRECTION_MENU_TYPE) {
 		this->switch_to_menu(INPUT_REDIRECTION_MENU_TYPE, this->input_redirection_menu, reset_data);
-		this->input_redirection_menu->insert_data(this->m_stype != ScreenType::TOP);
+		this->input_redirection_menu->insert_data((this->m_stype != ScreenType::TOP) || this->mirror_menu);
 	}
 }
 
@@ -1248,7 +1248,7 @@ void WindowScreen::setup_input_redirection_ip_menu(bool reset_data) {
 
 // Only for windows showing the bottom screen, which it is drawn into
 void WindowScreen::setup_remap_menu(bool touch_keys) {
-	if((!this->can_setup_menu()) || (this->m_stype == ScreenType::TOP) || (this->shared_data->ir_manager == NULL))
+	if((!this->can_setup_menu()) || ((this->m_stype == ScreenType::TOP) && (!this->mirror_menu)) || (this->shared_data->ir_manager == NULL))
 		return;
 	std::string path = this->shared_data->ir_manager->get_autosave_path();
 	if(!path.empty())
@@ -1823,15 +1823,30 @@ void WindowScreen::poll(bool do_everything) {
 			if(this->main_poll(event_data))
 				continue;
 		}
+		const bool mouse_press = (event_data.type == EVENT_MOUSE_BTN_PRESSED) || (event_data.type == EVENT_MOUSE_BTN_RELEASED);
 		if((this->loaded_menu == DEFAULT_MENU_TYPE) || (this->loaded_menu_ptr == NULL)) {
+			// With only the virtual mouse, a left click has to be able to open the menu
+			if(this->mirror_menu && this->shared_data->ir_manager->is_mouse_mode_active() && (event_data.type == EVENT_MOUSE_BTN_PRESSED) && (event_data.mouse_button == sf::Mouse::Button::Left)) {
+				this->setup_main_menu();
+				continue;
+			}
 			if(this->loaded_menu != RECONNECT_MENU_TYPE)
 				this->no_menu_poll(event_data);
 			continue;
 		}
+		if(this->mirror_menu && (mouse_press || (event_data.type == EVENT_MOUSE_MOVED))) { // Menus are laid out on the canvas
+			sf::Vector2i origin;
+			int scale;
+			if(this->mirror_menu_box(origin, scale)) {
+				event_data.mouse_x = (event_data.mouse_x - origin.x) / scale;
+				event_data.mouse_y = (event_data.mouse_y - origin.y) / scale;
+			}
+		}
 		if(this->loaded_menu == REMAP_MENU_TYPE) {
 			if((event_data.type != EVENT_MOUSE_BTN_PRESSED) || (event_data.mouse_button != sf::Mouse::Button::Left))
 				continue;
-			if(!this->remap_menu->click(this->m_win.mapPixelToCoords({event_data.mouse_x, event_data.mouse_y}, this->m_view)))
+			const sf::Vector2f point = this->mirror_menu ? sf::Vector2f((float)event_data.mouse_x, (float)event_data.mouse_y) : this->m_win.mapPixelToCoords({event_data.mouse_x, event_data.mouse_y}, this->m_view);
+			if(!this->remap_menu->click(point))
 				continue;
 		}
 		else if(!this->loaded_menu_ptr->poll(event_data))
@@ -3085,6 +3100,9 @@ void WindowScreen::reset_held_times(bool force) {
 }
 
 void WindowScreen::poll_window(bool do_everything) {
+	// Closed windows too: they have to say that they don't show the bottom screen any more
+	if(do_everything && (this->shared_data->ir_manager != NULL))
+		this->update_mirror_menu();
 	if(this->m_win.isOpen()) {
 		if(do_everything) {
 			auto curr_time = std::chrono::high_resolution_clock::now();
@@ -3235,7 +3253,7 @@ void WindowScreen::poll_window(bool do_everything) {
 }
 
 void WindowScreen::prepare_menu_draws(int view_size_x, int view_size_y) {
-	float menu_scaling_factor = (float)this->loaded_info.menu_scaling_factor;
+	float menu_scaling_factor = this->mirror_menu ? 1.0f : (float)this->loaded_info.menu_scaling_factor;
 	switch(this->loaded_menu) {
 		case CONNECT_MENU_TYPE:
 			this->connection_menu->prepare(menu_scaling_factor, view_size_x, view_size_y);
@@ -3291,7 +3309,9 @@ void WindowScreen::prepare_menu_draws(int view_size_x, int view_size_y) {
 		case REMAP_MENU_TYPE:
 			{
 				int x, y, width, height, window_width, window_height;
-				if(this->ir_bottom_screen_local_area(x, y, width, height, window_width, window_height)) {
+				if(this->mirror_menu)
+					this->remap_menu->set_area(sf::FloatRect({0, 0}, {(float)view_size_x, (float)view_size_y}));
+				else if(this->ir_bottom_screen_local_area(x, y, width, height, window_width, window_height)) {
 					const sf::Vector2f from = this->m_win.mapPixelToCoords({x, y}, this->m_view);
 					const sf::Vector2f to = this->m_win.mapPixelToCoords({x + width, y + height}, this->m_view);
 					this->remap_menu->set_area(sf::FloatRect(from, to - from));
@@ -3371,6 +3391,10 @@ void WindowScreen::prepare_menu_draws(int view_size_x, int view_size_y) {
 
 void WindowScreen::execute_menu_draws() {
 	float menu_scaling_factor = (float)this->loaded_info.menu_scaling_factor;
+	if(this->mirror_menu) {
+		this->draw_mirror_menu(1.0f);
+		return;
+	}
 	if((this->loaded_menu != DEFAULT_MENU_TYPE) && (this->loaded_menu_ptr != NULL))
 		this->loaded_menu_ptr->draw(menu_scaling_factor, this->m_win);
 }

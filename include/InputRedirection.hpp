@@ -9,6 +9,7 @@
 
 #include "DsControls.hpp"
 #include "Remap.hpp"
+#include "MenuOverlay.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -522,6 +523,34 @@ public:
 		}
 	};
 	TouchKeys get_touch_keys() { std::lock_guard<std::mutex> lock(this->mouse_mtx); return this->mouse_state.keys; }
+	// Menus on the mirrored screen. The mirror says whether an Android client is receiving it, the window showing
+	// the menu hands over its pixels, the mirror puts them on the pictures.
+	void set_menu_peer(bool connected) { this->menu_peer = connected; if(!connected) this->set_menu_overlay(MenuOverlay()); }
+	bool has_menu_peer() const { return this->menu_peer.load(); }
+	void set_menu_overlay(MenuOverlay overlay) {
+		std::lock_guard<std::mutex> lock(this->overlay_mtx);
+		this->menu_overlay = std::move(overlay);
+	}
+	MenuOverlay get_menu_overlay() const {
+		std::lock_guard<std::mutex> lock(this->overlay_mtx);
+		return this->menu_overlay;
+	}
+	// While menus are on the mirrored screen, the virtual mouse is this program's own: no window shows the bottom
+	// screen for the system pointer to be on. Clicks are handed to the window that has the menu.
+	struct MirrorClick { bool right; double u, v; }; // u, v: 0 to 1 across the bottom screen crop
+	void set_mirror_host(bool host) { this->mirror_host = host; }
+	std::vector<MirrorClick> take_mirror_clicks() {
+		std::lock_guard<std::mutex> lock(this->mouse_mtx);
+		std::vector<MirrorClick> out;
+		out.swap(this->mirror_clicks);
+		return out;
+	}
+	// The bottom screen crop, rows counted from the top
+	void get_touch_crop(int &x, int &y, int &width, int &height) const {
+		std::lock_guard<std::mutex> lock(this->mouse_mtx);
+		const int *c = this->mouse_state.crop;
+		x = c[0]; y = c[1]; width = c[2]; height = c[3];
+	}
 	void set_touch_keys(const TouchSet &keys) {
 		std::lock_guard<std::mutex> lock(this->mouse_mtx);
 		static_cast<TouchSet&>(this->mouse_state.keys) = keys;
@@ -571,6 +600,11 @@ private:
 	std::atomic<bool> slave_pause{false};
 	std::atomic<bool> slave_takes_touch{false}; // Window clicks are forwarded to the slave
 	std::atomic<bool> sliding{false};
+	std::atomic<bool> menu_peer{false};
+	std::atomic<bool> mirror_host{false};
+	std::vector<MirrorClick> mirror_clicks; // Guarded by mouse_mtx
+	mutable std::mutex overlay_mtx;
+	MenuOverlay menu_overlay;
 	int remote_dpad = 0, remote_dpad_now = 0; // Guarded by mtx
 	bool remote_l3 = false, remote_r3 = false;  // Guarded by mtx, like the two below
 	float remote_rx = 0.0f, remote_ry = 0.0f;
@@ -594,6 +628,7 @@ private:
 		bool was[2] = {false, false}, chord = false; // L3, R3 last time; both were down together
 		double clear_seconds = 0.0;
 		int touching = -1; // Which assignment is holding the touch screen
+		bool toggle_used[2] = {false, false}; // This press of L3 / R3 switched a mode: it is not a click
 		int held_dir[2] = {0, 0}; // D-pad direction seen while L3 / R3 is down
 		std::chrono::steady_clock::time_point slide_start{};
 		double r3_hold_seconds = 0.0, l3_hold_seconds = 0.0;
